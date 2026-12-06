@@ -1,0 +1,11 @@
+[package]
+name = "kizuki-ffi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+kizuki-core.workspace = true

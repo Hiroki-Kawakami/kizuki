@@ -1,0 +1,17 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/dict",
+    "crates/ffi",
+    "crates/cli",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+kizuki-core = { path = "crates/core" }
+kizuki-dict = { path = "crates/dict" }
