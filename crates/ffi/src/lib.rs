@@ -13,7 +13,8 @@ use std::ptr;
 use std::sync::Arc;
 
 use kizuki_core::{
-    Config, Dictionary, Engine, Key, KeyEvent, Mode, Modifiers, Output, SegmentKind, UserDictionary,
+    Config, Dictionary, Engine, History, Key, KeyEvent, Mode, Modifiers, Output, SegmentKind,
+    UserDictionary,
 };
 
 pub const KIZUKI_KEY_OTHER: u32 = 0;
@@ -42,7 +43,10 @@ pub const KIZUKI_SEGMENT_COMPOSING: u32 = 1;
 pub const KIZUKI_SEGMENT_ROMAJI: u32 = 2;
 pub const KIZUKI_SEGMENT_LABEL: u32 = 3;
 
-pub struct KizukiDictionary(Arc<UserDictionary>);
+pub struct KizukiDictionary {
+    user: Arc<UserDictionary>,
+    history: Arc<History>,
+}
 
 /// `raw` points into the other fields, which stay untouched until the next `publish`.
 pub struct KizukiEngine {
@@ -199,7 +203,10 @@ pub unsafe extern "C" fn kizuki_dictionary_load(
     match result {
         Ok(dict) => {
             let user = UserDictionary::in_memory(Arc::new(dict));
-            Box::into_raw(Box::new(KizukiDictionary(Arc::new(user))))
+            Box::into_raw(Box::new(KizukiDictionary {
+                user: Arc::new(user),
+                history: Arc::new(History::in_memory()),
+            }))
         }
         Err(message) => {
             if !error.is_null() && error_size > 0 {
@@ -230,8 +237,21 @@ pub unsafe extern "C" fn kizuki_dictionary_set_user_path(
     let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
         return false;
     };
-    let dict = dictionary.0.dictionary().clone();
-    dictionary.0 = Arc::new(UserDictionary::at(dict, Path::new(path)));
+    let dict = dictionary.user.dictionary().clone();
+    dictionary.user = Arc::new(UserDictionary::at(dict, Path::new(path)));
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kizuki_dictionary_set_history_path(
+    dictionary: *mut KizukiDictionary,
+    path: *const c_char,
+) -> bool {
+    let dictionary = unsafe { &mut *dictionary };
+    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return false;
+    };
+    dictionary.history = Arc::new(History::at(Path::new(path)));
     true
 }
 
@@ -239,8 +259,9 @@ pub unsafe extern "C" fn kizuki_dictionary_set_user_path(
 pub unsafe extern "C" fn kizuki_engine_new(
     dictionary: *const KizukiDictionary,
 ) -> *mut KizukiEngine {
-    let user = unsafe { &*dictionary }.0.clone();
-    let mut engine = Engine::with_user_dictionary(user, Config::default());
+    let dictionary = unsafe { &*dictionary };
+    let (user, history) = (dictionary.user.clone(), dictionary.history.clone());
+    let mut engine = Engine::with_user_data(user, history, Config::default());
     let output = engine.commit();
     let mut engine = Box::new(KizukiEngine {
         engine,
@@ -287,6 +308,11 @@ pub unsafe extern "C" fn kizuki_engine_commit(engine: *mut KizukiEngine) -> *con
     let engine = unsafe { &mut *engine };
     let output = engine.engine.commit();
     engine.publish(output)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kizuki_engine_forget_context(engine: *mut KizukiEngine) {
+    unsafe { &mut *engine }.engine.forget_context();
 }
 
 #[unsafe(no_mangle)]

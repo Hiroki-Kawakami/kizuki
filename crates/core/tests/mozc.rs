@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kizuki_core::{Converter, Dictionary};
+use kizuki_core::{Config, Context, Converter, Dictionary, Engine, Key};
 use kizuki_dict::{MozcSources, UserWord, WordClass};
 
 fn converter() -> Option<Converter> {
@@ -30,7 +30,7 @@ fn convert(conv: &Converter, input: &str) -> Vec<(String, usize)> {
             reading.push(c);
         }
     }
-    conv.convert(&reading, &hints)
+    conv.convert(&reading, &hints, &Context::default())
         .into_iter()
         .map(|c| (c.surface, c.len))
         .collect()
@@ -42,6 +42,44 @@ fn mozc_dictionary() {
     dictionary_words(&conv);
     okurigana_hints(&conv);
     user_words(&conv);
+    history(&conv);
+}
+
+fn history(conv: &Converter) {
+    let mut engine = Engine::new(
+        conv.user_dictionary().dictionary().clone(),
+        Config::default(),
+    );
+    let mut typ = |keys: &str| {
+        let mut out = None;
+        for c in keys.chars() {
+            let key = match c {
+                ' ' => Key::Space,
+                '\n' => Key::Enter,
+                '<' => Key::Left,
+                _ => Key::Char(c),
+            };
+            out = Some(engine.handle(key.into()));
+        }
+        out.unwrap()
+    };
+    let mut choose = |keys: &str, expected: &str| {
+        let mut out = typ(keys);
+        for _ in 0..20 {
+            if out.preedit[0].text == format!("▼{expected}") {
+                typ("\n<");
+                return;
+            }
+            out = typ(" ");
+        }
+        panic!("{keys}: no {expected}");
+    };
+    choose("Ame \ngaHuTta", "降った");
+    choose("Ame \ngaHuTta", "降った");
+    assert_eq!(typ("Ame \ngaHuTta").preedit[0].text, "▼降った");
+    typ("\n<");
+    // Another form of the same word.
+    assert_eq!(typ("Ame \ngaHuRu").preedit[0].text, "▼降る");
 }
 
 fn user_words(conv: &Converter) {

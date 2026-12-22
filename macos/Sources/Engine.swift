@@ -26,6 +26,9 @@ final class ConversionDictionary {
         if !kizuki_dictionary_set_user_path(handle, Self.userDictionaryPath) {
             NSLog("kizuki: cannot use %@", Self.userDictionaryPath)
         }
+        if !kizuki_dictionary_set_history_path(handle, Self.historyPath) {
+            NSLog("kizuki: cannot use %@", Self.historyPath)
+        }
     }
 
     deinit {
@@ -34,6 +37,8 @@ final class ConversionDictionary {
 
     private static let userDictionaryPath = URL.applicationSupportDirectory
         .appending(path: "Kizuki/user-dictionary.tsv").path(percentEncoded: false)
+    private static let historyPath = URL.applicationSupportDirectory
+        .appending(path: "Kizuki/history.tsv").path(percentEncoded: false)
 }
 
 enum InputMode {
@@ -86,6 +91,10 @@ final class Engine {
 
     func commit() -> EngineOutput {
         EngineOutput(kizuki_engine_commit(handle).pointee)
+    }
+
+    func forgetContext() {
+        kizuki_engine_forget_context(handle)
     }
 
     func setMode(_ mode: InputMode) -> EngineOutput {

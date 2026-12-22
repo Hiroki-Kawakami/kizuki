@@ -5,10 +5,11 @@
 
 use std::sync::Arc;
 
-use kizuki_dict::{Dictionary, UserDictionary, UserWord, WordClass, infer_words};
+use kizuki_dict::{Dictionary, History, UserDictionary, UserWord, WordClass, infer_words};
 
 use crate::convert::{Candidate, Converter};
 use crate::kana;
+use crate::ranking::Context;
 use crate::romaji::Romaji;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +147,7 @@ pub struct Output {
     pub preedit: Vec<PreeditSegment>,
     pub candidates: Option<CandidateList>,
     pub mode: Mode,
-    /// A problem with the user dictionary, for logging. Input goes on regardless.
+    /// A problem with the user dictionary or the history, for logging. Input goes on regardless.
     pub error: Option<String>,
 }
 
@@ -220,18 +221,25 @@ pub struct Engine {
     romaji: Romaji,
     state: State,
     registration: Option<Registration>,
+    context: Context,
     error: Option<String>,
 }
 
 impl Engine {
-    /// Registered words are kept in memory only.
+    /// Registered words and the history are kept in memory only.
     pub fn new(dict: Arc<Dictionary>, config: Config) -> Engine {
-        Engine::with_user_dictionary(Arc::new(UserDictionary::in_memory(dict)), config)
+        let user = UserDictionary::in_memory(dict);
+        Engine::with_user_data(Arc::new(user), Arc::new(History::in_memory()), config)
     }
 
-    pub fn with_user_dictionary(user: Arc<UserDictionary>, config: Config) -> Engine {
+    pub fn with_user_data(
+        user: Arc<UserDictionary>,
+        history: Arc<History>,
+        config: Config,
+    ) -> Engine {
         Engine {
-            converter: Converter::with_user_dictionary(user),
+            converter: Converter::with_user_data(user, history),
+            context: Context::default(),
             config,
             mode: Mode::Kana,
             romaji: Romaji::default(),
@@ -253,7 +261,15 @@ impl Engine {
         } else {
             self.dispatch(event, &mut commit)
         };
+        if !consumed {
+            self.forget_context();
+        }
         self.output(consumed, commit)
+    }
+
+    /// Stops relating the next word to the last one, for when the cursor may have moved without a key.
+    pub fn forget_context(&mut self) {
+        self.context = Context::default();
     }
 
     /// Commits whatever is being composed, for when input ends without a key such as on focus loss.
@@ -263,6 +279,7 @@ impl Engine {
         if let Some(r) = self.registration.take() {
             commit = r.origin.reading.iter().collect();
         }
+        self.forget_context();
         self.output(true, commit)
     }
 
@@ -363,6 +380,7 @@ impl Engine {
         if let Some(r) = self.registration.take() {
             commit.push_str(&r.surface);
         }
+        self.forget_context();
         self.mode = Mode::Kana;
         if let Err(e) = self.converter.user_dictionary().add(word) {
             self.error = Some(e.to_string());
@@ -372,6 +390,9 @@ impl Engine {
     fn switch_mode(&mut self, mode: Mode, commit: &mut String) {
         if mode == Mode::Direct {
             commit.push_str(&self.take_visible());
+            if self.registration.is_none() {
+                self.forget_context();
+            }
         }
         self.mode = mode;
     }
@@ -397,9 +418,35 @@ impl Engine {
             return false;
         }
         match std::mem::replace(&mut self.state, State::Idle) {
-            State::Idle => self.idle(event.key, commit),
+            State::Idle => {
+                let start = commit.len();
+                let consumed = self.idle(event.key, commit);
+                self.follow_with_kana(&commit[start..]);
+                consumed
+            }
             State::Composing(c) => self.composing(c, event.key, commit),
             State::Converting(c) => self.converting(c, event.key, commit),
+        }
+    }
+
+    fn follow_with_kana(&mut self, text: &str) {
+        if self.registration.is_none() {
+            self.context.push_kana(text);
+        }
+    }
+
+    fn learn(&mut self, c: &Converting) {
+        if self.registration.is_none() {
+            self.converter
+                .learn(&c.candidates, c.selected, &self.context);
+            self.context = self.converter.context_after(&c.candidates[c.selected]);
+        }
+    }
+
+    fn commit_katakana(&mut self, reading: &[char], commit: &mut String) {
+        commit.push_str(&kana::to_katakana(&reading.iter().collect::<String>()));
+        if self.registration.is_none() {
+            self.forget_context();
         }
     }
 
@@ -448,7 +495,7 @@ impl Engine {
         match key {
             Key::Char('q' | 'Q') => {
                 c.reading.extend(self.romaji.flush().chars());
-                commit.push_str(&kana::to_katakana(&c.reading.iter().collect::<String>()));
+                self.commit_katakana(&c.reading, commit);
                 return true;
             }
             Key::Char(ch) if ch.is_ascii_uppercase() => {
@@ -475,7 +522,9 @@ impl Engine {
             }
             Key::Enter => {
                 c.reading.extend(self.romaji.flush().chars());
-                commit.extend(c.reading.iter());
+                let kana: String = c.reading.iter().collect();
+                self.follow_with_kana(&kana);
+                commit.push_str(&kana);
                 return true;
             }
             Key::Backspace => {
@@ -621,7 +670,7 @@ impl Engine {
                 }
             }
             Key::Char('q' | 'Q') => {
-                commit.push_str(&kana::to_katakana(&c.reading.iter().collect::<String>()));
+                self.commit_katakana(&c.reading, commit);
                 return true;
             }
             Key::Char(ch) => {
@@ -658,12 +707,15 @@ impl Engine {
         if let Err(e) = self.converter.user_dictionary().refresh() {
             self.error = Some(e.to_string());
         }
+        if let Err(e) = self.converter.history().refresh() {
+            self.error = Some(e.to_string());
+        }
         let effective: Vec<usize> = hints
             .iter()
             .copied()
             .filter(|&p| p > 0 && p < reading.len())
             .collect();
-        let candidates = self.converter.convert(&reading, &effective);
+        let candidates = self.converter.convert(&reading, &effective, &self.context);
         Converting {
             reading,
             hints,
@@ -677,10 +729,13 @@ impl Engine {
     }
 
     fn commit_selected(&mut self, c: Converting, commit: &mut String) {
+        self.learn(&c);
         let cand = &c.candidates[c.selected];
         commit.push_str(&cand.surface);
         if c.rest_is_kana() {
-            commit.extend(&c.reading[cand.len..]);
+            let rest: String = c.reading[cand.len..].iter().collect();
+            self.follow_with_kana(&rest);
+            commit.push_str(&rest);
         } else if cand.len < c.reading.len() {
             let len = cand.len;
             self.state = State::Composing(Composing {
@@ -728,6 +783,7 @@ impl Engine {
                 text.push_str(&self.romaji.flush());
             }
             State::Converting(c) => {
+                self.learn(&c);
                 let cand = &c.candidates[c.selected];
                 text.push_str(&cand.surface);
                 text.extend(c.reading[cand.len..].iter());

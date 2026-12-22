@@ -6,11 +6,17 @@
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::ptr;
+use std::sync::LazyLock;
 
 use kizuki_dict::{Dictionary, MozcSources};
 use kizuki_ffi::*;
 
-fn dictionary_file() -> CString {
+fn dictionary_file() -> &'static CStr {
+    static FILE: LazyLock<CString> = LazyLock::new(write_dictionary);
+    &FILE
+}
+
+fn write_dictionary() -> CString {
     let src = MozcSources {
         id_def: "0 BOS/EOS,*,*,*,*,*,*\n1 名詞,一般,*,*,*,*,*\n".into(),
         connection: "2\n0\n0\n0\n0\n".into(),
@@ -96,6 +102,49 @@ fn registered_words_are_kept_in_the_user_file() {
     }
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.ends_with("\nう\tあ\t名詞\n"), "{saved}");
+}
+
+#[test]
+fn uses_are_saved_and_read_back() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("history.tsv");
+    let _ = std::fs::remove_file(&path);
+    let history_path = CString::new(path.to_str().unwrap()).unwrap();
+    let new_engine = || unsafe {
+        let dict = kizuki_dictionary_load(dictionary_file().as_ptr(), ptr::null_mut(), 0);
+        assert!(kizuki_dictionary_set_history_path(
+            dict,
+            history_path.as_ptr()
+        ));
+        let engine = kizuki_engine_new(dict);
+        kizuki_dictionary_free(dict);
+        engine
+    };
+    let start = |engine| unsafe {
+        for c in "Kaki".chars() {
+            kizuki_engine_handle(engine, event(KIZUKI_KEY_CHAR, c));
+        }
+        let out = &*kizuki_engine_handle(engine, event(KIZUKI_KEY_SPACE, '\0'));
+        text((*out.preedit).text)
+    };
+    unsafe {
+        let engine = new_engine();
+        for _ in 0..2 {
+            assert_eq!(start(engine), "▼牡蠣");
+            kizuki_engine_handle(engine, event(KIZUKI_KEY_SPACE, '\0'));
+            kizuki_engine_handle(engine, event(KIZUKI_KEY_ENTER, '\0'));
+            kizuki_engine_forget_context(engine);
+        }
+        kizuki_engine_free(engine);
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let engine = new_engine();
+        assert_eq!(start(engine), "▼柿");
+        kizuki_engine_free(engine);
+    }
 }
 
 #[test]

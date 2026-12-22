@@ -6,6 +6,7 @@
 mod convert;
 mod engine;
 mod kana;
+mod ranking;
 mod romaji;
 
 #[cfg(test)]
@@ -16,4 +17,5 @@ pub use engine::{
     CandidateList, Config, Engine, Key, KeyEvent, Mode, Modifiers, Output, PreeditSegment,
     SegmentKind,
 };
-pub use kizuki_dict::{Dictionary, UserDictionary};
+pub use kizuki_dict::{Dictionary, History, UserDictionary};
+pub use ranking::Context;

@@ -30,6 +30,8 @@ else {
     exit(1)
 }
 
+InputController.watchClicks()
+
 withExtendedLifetime(server) {
     NSApplication.shared.run()
 }

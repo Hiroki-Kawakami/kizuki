@@ -87,7 +87,7 @@ fn dict() -> Arc<Dictionary> {
 fn convert(reading: &str, hints: &[usize]) -> Vec<(String, usize)> {
     let chars: Vec<char> = reading.chars().collect();
     Converter::new(dict())
-        .convert(&chars, hints)
+        .convert(&chars, hints, &Context::default())
         .into_iter()
         .map(|c| (c.surface, c.len))
         .collect()
@@ -159,6 +159,14 @@ impl Session {
             engine: Engine::new(dict(), Config::default()),
             committed: String::new(),
             last: None,
+        }
+    }
+
+    fn with_user_dictionary(user: Arc<UserDictionary>) -> Session {
+        let history = Arc::new(History::in_memory());
+        Session {
+            engine: Engine::with_user_data(user, history, Config::default()),
+            ..Session::new()
         }
     }
 
@@ -701,8 +709,7 @@ fn failure_to_save_is_reported_but_the_word_is_usable() {
     let dir = std::env::temp_dir().join(format!("kizuki-engine-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let user = Arc::new(UserDictionary::at(dict(), &dir));
-    let mut s = Session::new();
-    s.engine = Engine::with_user_dictionary(user, Config::default());
+    let mut s = Session::with_user_dictionary(user);
     s.typ("Nu").start_registration();
     s.typ("Ki \n\n");
     assert!(s.last.as_ref().unwrap().error.is_some());
@@ -718,14 +725,93 @@ fn a_word_saved_under_several_classes_is_listed_once() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("user-dictionary.tsv");
     std::fs::write(&path, "おくる\t送る\t名詞\nおくる\t送る\t五段ラ行\n").unwrap();
-    let mut s = Session::new();
     let user = Arc::new(UserDictionary::at(dict(), &path));
-    s.engine = Engine::with_user_dictionary(user, Config::default());
+    let mut s = Session::with_user_dictionary(user);
     s.typ("Okuru  ");
     let list = s.list().unwrap().0;
     assert_eq!(list[0], "送る");
     assert_eq!(list.iter().filter(|c| *c == "送る").count(), 1, "{list:?}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_word_comes_first_once_it_was_chosen_twice() {
+    let mut s = Session::new();
+    for _ in 0..2 {
+        s.typ("AtTe");
+        assert_eq!(s.preedit(), "▼合って");
+        s.typ("  \n");
+        assert_eq!(s.take(), "会って");
+    }
+    s.typ("AtTe");
+    assert_eq!(s.preedit(), "▼会って");
+    s.typ("  \n");
+    assert_eq!(s.take(), "合って");
+    s.typ("AtTe");
+    assert_eq!(s.preedit(), "▼会って");
+}
+
+#[test]
+fn a_word_much_worse_than_the_first_takes_more_uses() {
+    let mut s = Session::new();
+    let mut uses = 0;
+    loop {
+        s.typ("Shizen ");
+        if s.preedit() == "▼至善" {
+            break;
+        }
+        s.typ(" \n");
+        uses += 1;
+        assert!(uses < 10);
+    }
+    assert_eq!(uses, 5);
+}
+
+#[test]
+fn a_word_is_preferred_after_the_word_it_followed() {
+    let mut s = Session::new();
+    for _ in 0..3 {
+        s.typ("AtTe\n");
+        s.key(Key::Left);
+    }
+    for _ in 0..2 {
+        s.typ("Tenki \n").typ("de").typ("AtTe  \n");
+        s.key(Key::Left);
+    }
+    s.typ("Tenki \n").typ("de").typ("AtTe");
+    assert_eq!(s.preedit(), "▼会って");
+    s.key(Key::Escape).key(Key::Escape);
+    s.engine.forget_context();
+    s.typ("AtTe");
+    assert_eq!(s.preedit(), "▼合って");
+}
+
+#[test]
+fn a_registered_word_stays_first() {
+    let mut s = Session::new();
+    s.typ("Nu").start_registration();
+    s.typ("Ki \n\n");
+    for _ in 0..5 {
+        s.typ("Nu  \n");
+    }
+    s.typ("Nu ");
+    assert_eq!(s.preedit(), "▼気");
+}
+
+#[test]
+fn input_of_a_registration_is_not_learned() {
+    let mut s = Session::new();
+    for _ in 0..5 {
+        s.typ("Nu").start_registration();
+        s.typ("AtTe  \n");
+        assert_eq!(s.preedit(), "[登録:ぬ]会って");
+        for _ in 0..3 {
+            s.key(Key::Backspace);
+        }
+        s.key(Key::Escape).key(Key::Escape).key(Key::Escape);
+    }
+    s.typ("AtTe");
+    assert_eq!(s.preedit(), "▼合って");
 }
 
 #[test]

@@ -8,8 +8,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
 
+use crate::file::{self, Stamp};
 use crate::{Dictionary, Error, UserWord, WordClass};
 
 const HEADER: &str =
@@ -24,7 +24,7 @@ pub struct UserDictionary {
 
 #[derive(Default)]
 struct State {
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<Stamp>,
     words: Vec<UserWord>,
     /// Words that could not be written to the file.
     unsaved: Vec<UserWord>,
@@ -101,11 +101,7 @@ impl UserDictionary {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let stamp = match fs::metadata(path) {
-            Ok(m) => Some((m.modified()?, m.len())),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        let stamp = file::stamp(path)?;
         if stamp == state.stamp {
             return Ok(());
         }
@@ -209,19 +205,7 @@ fn save(path: &Path, word: &UserWord) -> Result<(), Error> {
     }
     text.push_str(&format_line(word).unwrap_or_default());
     text.push('\n');
-
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    // Renaming keeps the old words if writing is interrupted, but would replace a symbolic link.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let temporary = target.with_extension("tmp");
-    fs::write(&temporary, text)?;
-    if let Ok(metadata) = fs::metadata(&target) {
-        fs::set_permissions(&temporary, metadata.permissions())?;
-    }
-    fs::rename(&temporary, &target)?;
-    Ok(())
+    file::replace(path, &text, false)
 }
 
 #[cfg(test)]

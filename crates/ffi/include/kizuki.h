@@ -94,7 +94,7 @@ typedef struct {
     size_t candidate_selected;
     size_t candidate_position;
     size_t candidate_total;
-    /* A problem with the user dictionary, for logging. Empty when there is none. */
+    /* A problem with the user dictionary or the history, for logging. Empty when there is none. */
     KizukiStr error;
 } KizukiOutput;
 
@@ -106,6 +106,9 @@ KizukiDictionary *kizuki_dictionary_load(const char *path, char *error, size_t e
  * lost with the dictionary. Affects engines created afterwards. Returns false if `path` is not UTF-8.
  */
 bool kizuki_dictionary_set_user_path(KizukiDictionary *dictionary, const char *path);
+
+/* The same for how often words were used, which is saved in the background a few seconds after use. */
+bool kizuki_dictionary_set_history_path(KizukiDictionary *dictionary, const char *path);
 
 /* Engines created from the dictionary stay valid. */
 void kizuki_dictionary_free(KizukiDictionary *dictionary);
@@ -119,6 +122,9 @@ const KizukiOutput *kizuki_engine_handle(KizukiEngine *engine, KizukiKeyEvent ev
 
 /* Commits whatever is being composed, for when input ends without a key such as on focus loss. */
 const KizukiOutput *kizuki_engine_commit(KizukiEngine *engine);
+
+/* Stops relating the next word to the last one, for when the cursor may have moved without a key. */
+void kizuki_engine_forget_context(KizukiEngine *engine);
 
 /* Switches the mode without a key press. */
 const KizukiOutput *kizuki_engine_set_mode(KizukiEngine *engine, KizukiMode mode);

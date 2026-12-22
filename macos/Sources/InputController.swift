@@ -31,11 +31,29 @@ final class InputController: IMKInputController {
     private let engine = ConversionDictionary.shared.map(Engine.init)
     private var systemMode: InputMode?
     private var hasMarkedText = false
+    private var seenClicks = 0
+
+    private static var clicks = 0
+    private static var clickMonitor: Any?
+
+    /// A click may move the cursor, which input methods are not told about.
+    static func watchClicks() {
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { _ in
+            clicks += 1
+        }
+        if clickMonitor == nil {
+            NSLog("kizuki: cannot watch mouse clicks")
+        }
+    }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let engine, let event, event.type == .keyDown,
             let client = sender as? IMKTextInput
         else { return false }
+        if seenClicks != Self.clicks {
+            seenClicks = Self.clicks
+            engine.forgetContext()
+        }
         let output = engine.handle(KizukiKeyEvent(event))
         apply(output, to: client)
         return output.consumed
@@ -70,7 +88,7 @@ final class InputController: IMKInputController {
 
     private func apply(_ output: EngineOutput, to client: IMKTextInput) {
         if !output.error.isEmpty {
-            NSLog("kizuki: user dictionary: %@", output.error)
+            NSLog("kizuki: user data: %@", output.error)
         }
         if !output.commit.isEmpty {
             client.insertText(output.commit, replacementRange: Self.noReplacement)

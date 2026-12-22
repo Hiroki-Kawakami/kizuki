@@ -8,9 +8,10 @@ use std::collections::{BinaryHeap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use kizuki_dict::{Dictionary, UserDictionary, UserIndex};
+use kizuki_dict::{Dictionary, History, UserDictionary, UserIndex};
 
 use crate::kana;
+use crate::ranking::Context;
 
 const MAX_WORD_LEN: usize = 16;
 const UNKNOWN_COST: i32 = 20000;
@@ -22,9 +23,11 @@ const USER_COST: i32 = 5000;
 const HINT_KANJI_AFTER_COST: i32 = 10000;
 /// For a word whose kanji ends before the hint rather than at it.
 const HINT_EARLY_KANJI_COST: i32 = 3000;
+/// Keeps candidates with kanji after a hint below the others unless the user chose otherwise.
+const KANJI_AFTER_HINT_SCORE: i32 = 30000;
 const MAX_CANDIDATES: usize = 64;
 const MAX_POPS: usize = 20000;
-const BOS_EOS: u16 = 0;
+pub(crate) const BOS_EOS: u16 = 0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -33,6 +36,10 @@ pub struct Candidate {
     pub len: usize,
     pub cost: i32,
     pub words: Vec<Word>,
+    /// Orders candidates before what the user chose earlier is considered; lower is better.
+    pub(crate) score: i32,
+    /// Always listed first, as the user registered it for this very reading.
+    pub(crate) registered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +54,7 @@ pub struct Word {
 pub struct Converter {
     dict: Arc<Dictionary>,
     user: Arc<UserDictionary>,
+    history: Arc<History>,
     noun: Vec<bool>,
     unknown_pos: u16,
 }
@@ -100,10 +108,11 @@ impl Ord for State {
 
 impl Converter {
     pub fn new(dict: Arc<Dictionary>) -> Converter {
-        Converter::with_user_dictionary(Arc::new(UserDictionary::in_memory(dict)))
+        let user = UserDictionary::in_memory(dict);
+        Converter::with_user_data(Arc::new(user), Arc::new(History::in_memory()))
     }
 
-    pub fn with_user_dictionary(user: Arc<UserDictionary>) -> Converter {
+    pub fn with_user_data(user: Arc<UserDictionary>, history: Arc<History>) -> Converter {
         let dict = user.dictionary().clone();
         let noun = (0..dict.pos_count())
             .map(|i| dict.pos_feature(i as u16).starts_with("名詞"))
@@ -112,6 +121,7 @@ impl Converter {
         Converter {
             dict,
             user,
+            history,
             noun,
             unknown_pos,
         }
@@ -125,23 +135,29 @@ impl Converter {
         &self.user
     }
 
+    pub fn history(&self) -> &Arc<History> {
+        &self.history
+    }
+
     /// Candidates for the first phrase of `reading`, best first. When the phrase is a run of nouns, only
     /// the first candidate covers the whole run and the rest cover its leading noun.
     /// User words read exactly as `reading` in their dictionary form come before everything else.
     /// Each position in `hints` is where okurigana begins, less than the length of `reading`. Candidates
     /// with only kana after it come first, and among them kanji ending right there is preferred.
-    pub fn convert(&self, reading: &[char], hints: &[usize]) -> Vec<Candidate> {
+    pub fn convert(&self, reading: &[char], hints: &[usize], context: &Context) -> Vec<Candidate> {
         let n = reading.len();
         if n == 0 {
             return Vec::new();
         }
+        let left_rid = self.left_rid(context);
         let user = self.user.index();
         let lat = self.build_lattice(reading, hints, &user);
         let mut candidates = self.exact_user_words(&lat, reading, &user);
         let mut seen: HashSet<(String, usize)> = HashSet::new();
         candidates.retain(|c| seen.insert((c.surface.clone(), c.len)));
         let registered = candidates.len();
-        let Some((best, _)) = self.paths(&lat, n, BOS_EOS, |_, _| true).next() else {
+        let best = self.paths(&lat, left_rid, n, BOS_EOS, |_, _| true).next();
+        let Some((best, _)) = best else {
             let surface: String = reading.iter().collect();
             if seen.insert((surface.clone(), n)) {
                 candidates.push(Candidate {
@@ -149,6 +165,8 @@ impl Converter {
                     len: n,
                     cost: 0,
                     words: Vec::new(),
+                    score: 0,
+                    registered: false,
                 });
             }
             return candidates;
@@ -167,7 +185,7 @@ impl Converter {
                 let right_lid = best
                     .get(phrase_last + 1)
                     .map_or(BOS_EOS, |&b| lat.nodes[b].lid);
-                let cost = self.path_cost(&lat, compound, right_lid);
+                let cost = self.path_cost(&lat, compound, left_rid, right_lid);
                 let c = self.candidate(&lat, reading, compound, cost);
                 if seen.insert((c.surface.clone(), c.len)) {
                     candidates.push(c);
@@ -175,6 +193,7 @@ impl Converter {
                 self.collect(
                     &lat,
                     reading,
+                    left_rid,
                     node(i).end,
                     node(i + 1).lid,
                     &mut seen,
@@ -188,6 +207,7 @@ impl Converter {
                 self.collect(
                     &lat,
                     reading,
+                    left_rid,
                     node(phrase_last).end,
                     right_lid,
                     &mut seen,
@@ -195,7 +215,16 @@ impl Converter {
                 );
             }
         }
-        candidates[registered..].sort_by_key(|c| has_kanji_after_hint(c, hints));
+        let others = &mut candidates[registered..];
+        for c in others.iter_mut() {
+            if has_kanji_after_hint(c, hints) {
+                c.score += KANJI_AFTER_HINT_SCORE;
+            }
+        }
+        others.sort_by_key(|c| has_kanji_after_hint(c, hints));
+        // A run of nouns keeps its place: it is listed once, not ranked against its leading noun.
+        let run = matches!(others, [a, b, ..] if a.len > b.len) as usize;
+        self.rank(&mut others[run..], context);
         candidates
     }
 
@@ -215,23 +244,28 @@ impl Converter {
                     let node = &lat.nodes[id];
                     node.end == reading.len() && node.lid == e.pos && node.surface == e.surface
                 })?;
-                let cost = self.path_cost(lat, &[id], BOS_EOS);
-                Some(self.candidate(lat, reading, &[id], cost))
+                let cost = self.path_cost(lat, &[id], BOS_EOS, BOS_EOS);
+                Some(Candidate {
+                    registered: true,
+                    ..self.candidate(lat, reading, &[id], cost)
+                })
             })
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect(
         &self,
         lat: &Lattice,
         reading: &[char],
+        left_rid: u16,
         end: usize,
         right_lid: u16,
         seen: &mut HashSet<(String, usize)>,
         out: &mut Vec<Candidate>,
     ) {
         let strict = |a: &Node, b: &Node| !self.dict.is_boundary(a.rid, b.lid);
-        for (path, cost) in self.paths(lat, end, right_lid, strict) {
+        for (path, cost) in self.paths(lat, left_rid, end, right_lid, strict) {
             let c = self.candidate(lat, reading, &path, cost);
             if seen.insert((c.surface.clone(), c.len)) {
                 out.push(c);
@@ -323,6 +357,7 @@ impl Converter {
     fn paths<'a>(
         &'a self,
         lat: &'a Lattice,
+        left_rid: u16,
         end: usize,
         right_lid: u16,
         edge_ok: impl Fn(&Node, &Node) -> bool + 'a,
@@ -335,7 +370,7 @@ impl Converter {
                     continue;
                 }
                 let best_prev = if pos == 0 {
-                    Some(self.dict.connection_cost(BOS_EOS, node.lid))
+                    Some(self.dict.connection_cost(left_rid, node.lid))
                 } else {
                     lat.ending_at[pos]
                         .iter()
@@ -406,8 +441,8 @@ impl Converter {
         })
     }
 
-    fn path_cost(&self, lat: &Lattice, path: &[usize], right_lid: u16) -> i32 {
-        let mut prev_rid = BOS_EOS;
+    fn path_cost(&self, lat: &Lattice, path: &[usize], left_rid: u16, right_lid: u16) -> i32 {
+        let mut prev_rid = left_rid;
         let mut cost = 0;
         for &id in path {
             let node = &lat.nodes[id];
@@ -436,6 +471,8 @@ impl Converter {
             len: path.last().map_or(0, |&id| lat.nodes[id].end),
             cost,
             words,
+            score: cost,
+            registered: false,
         }
     }
 }
@@ -470,7 +507,7 @@ fn hint_cost(reading: &[char], node: &Node, hints: &[usize]) -> Option<i32> {
 }
 
 /// The length of `reading` without the kana that `surface` ends in.
-fn kanji_len(reading: &[char], surface: &str) -> usize {
+pub(crate) fn kanji_len(reading: &[char], surface: &str) -> usize {
     let surface: Vec<char> = surface.chars().map(kana::to_hiragana).collect();
     let shared = reading
         .iter()
