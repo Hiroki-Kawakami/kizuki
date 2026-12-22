@@ -37,6 +37,7 @@ enum {
     KIZUKI_KEY_RIGHT = 9,
     KIZUKI_KEY_KANA = 10,
     KIZUKI_KEY_EISU = 11,
+    KIZUKI_KEY_TAB = 12,
 };
 
 typedef uint32_t KizukiModifiers;
@@ -64,6 +65,8 @@ enum {
     KIZUKI_SEGMENT_CONVERTED = 0,
     KIZUKI_SEGMENT_COMPOSING = 1,
     KIZUKI_SEGMENT_ROMAJI = 2,
+    /* Tells what the text after it is for. Not part of the input. */
+    KIZUKI_SEGMENT_LABEL = 3,
 };
 
 typedef struct {
@@ -91,10 +94,18 @@ typedef struct {
     size_t candidate_selected;
     size_t candidate_position;
     size_t candidate_total;
+    /* A problem with the user dictionary, for logging. Empty when there is none. */
+    KizukiStr error;
 } KizukiOutput;
 
 /* Returns NULL on failure and writes a NUL-terminated message to `error` if it is not NULL. */
 KizukiDictionary *kizuki_dictionary_load(const char *path, char *error, size_t error_size);
+
+/*
+ * Keeps registered words in the file at `path`, which is created when needed. Without this they are
+ * lost with the dictionary. Affects engines created afterwards. Returns false if `path` is not UTF-8.
+ */
+bool kizuki_dictionary_set_user_path(KizukiDictionary *dictionary, const char *path);
 
 /* Engines created from the dictionary stay valid. */
 void kizuki_dictionary_free(KizukiDictionary *dictionary);

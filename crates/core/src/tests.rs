@@ -22,6 +22,9 @@ const POS: &[&str] = &[
     "助動詞,*,*,*,特殊・デス,基本形,です",
     "感動詞,*,*,*,*,*,*",
     "名詞,接尾,一般,*,*,*,*",
+    "動詞,自立,*,*,五段動詞,基本形,*",
+    "動詞,自立,*,*,五段動詞,連用タ接続,*",
+    "助動詞,*,*,*,特殊・タ,基本形,た",
 ];
 
 const SEGMENTER: &str = "\
@@ -57,6 +60,11 @@ const WORDS: &str = "\
 ようい\t1\t1\t2500\t容易
 する\t5\t5\t500\tする
 さん\t11\t11\t1000\tさん
+た\t14\t14\t0\tた
+き\t1\t1\t3000\t気
+づけ\t1\t1\t3000\t付
+おく\t1\t1\t3000\t奥
+おくる\t12\t12\t3000\t贈る
 ";
 
 fn dict() -> Arc<Dictionary> {
@@ -381,6 +389,198 @@ fn other_keys_pass_through_only_when_idle() {
     s.typ(" ");
     assert!(s.key(Key::Other).last.as_ref().unwrap().consumed);
     assert_eq!(s.preedit(), "▼合って");
+}
+
+impl Session {
+    fn start_registration(&mut self) -> &mut Self {
+        self.key(Key::Space).key(Key::Tab)
+    }
+}
+
+#[test]
+fn tab_starts_registration_from_any_candidate() {
+    let mut s = Session::new();
+    s.typ("Atte ").key(Key::Tab);
+    assert_eq!(s.preedit(), "[登録:あって]");
+    s.typ("  ").key(Key::Tab);
+    assert_eq!(s.preedit(), "[登録:あって]");
+    s.key(Key::Escape);
+    assert_eq!(s.preedit(), "▼合って");
+    assert_eq!(s.list(), None);
+
+    s.typ(" ");
+    let (list, selected) = (s.list(), s.preedit());
+    s.key(Key::Tab);
+    assert_eq!(s.list(), None);
+    s.key(Key::Escape);
+    assert_eq!((s.list(), s.preedit()), (list, selected));
+    assert_eq!(s.take(), "");
+}
+
+#[test]
+fn space_stops_at_the_last_candidate() {
+    let mut s = Session::new();
+    s.typ("Nu     ");
+    assert_eq!(s.list().unwrap().0, ["ぬ"]);
+    assert_eq!(s.preedit(), "▼ぬ");
+}
+
+#[test]
+fn tab_does_nothing_while_composing_and_passes_through_when_idle() {
+    let mut s = Session::new();
+    assert!(!s.key(Key::Tab).last.as_ref().unwrap().consumed);
+    s.typ("Nu").key(Key::Tab);
+    assert_eq!(s.preedit(), "▽ぬ");
+    assert!(s.last.as_ref().unwrap().consumed);
+}
+
+#[test]
+fn registered_noun_is_committed_and_comes_first() {
+    let mut s = Session::new();
+    s.typ("Kiduke").start_registration();
+    s.typ("Ki ");
+    assert_eq!(s.preedit(), "[登録:きづけ]▼気");
+    s.typ("\nDuke \n");
+    assert_eq!(s.preedit(), "[登録:きづけ]気付");
+    assert_eq!(s.take(), "");
+    s.typ("\n");
+    assert_eq!(s.take(), "気付");
+    assert_eq!(s.preedit(), "");
+    s.typ("Kiduke ");
+    assert_eq!(s.preedit(), "▼気付");
+}
+
+#[test]
+fn okurigana_is_never_doubled() {
+    for keys in ["Okuru", "OkuRu"] {
+        let mut s = Session::new();
+        s.typ(keys).start_registration();
+        // The kanji is not in the test dictionary, so a letter stands in for it.
+        s.key(Key::Eisu).typ("X").key(Key::Kana).typ("ru\n");
+        assert_eq!(
+            s.list().unwrap(),
+            (
+                vec![
+                    "Xる（Xらない・Xった）".into(),
+                    "Xる（Xない・Xた）".into(),
+                    "Xる（活用しない）".into()
+                ],
+                0
+            )
+        );
+        assert_eq!(s.preedit(), "[登録:おくる]Xる");
+        s.typ("\n");
+        assert_eq!(s.take(), "Xる");
+        s.typ("Okuru ");
+        assert_eq!(s.preedit(), "▼Xる");
+        s.key(Key::Escape).key(Key::Escape);
+        s.typ("Okutta ");
+        assert_eq!(s.preedit(), "▼Xった");
+    }
+}
+
+#[test]
+fn registering_a_conjugated_form_adds_its_dictionary_form() {
+    let mut s = Session::new();
+    s.typ("Gugutta").start_registration();
+    s.typ("Guguq").typ("tta\n");
+    assert_eq!(s.list().unwrap().0[0], "ググる（ググらない・ググった）");
+    s.key(Key::Down);
+    assert_eq!(s.list().unwrap().1, 1);
+    s.key(Key::Escape);
+    assert_eq!(s.preedit(), "[登録:ぐぐった]ググった");
+    s.typ("\n1");
+    assert_eq!(s.take(), "ググった");
+    s.typ("Guguru ");
+    assert_eq!(s.preedit(), "▼ググる");
+}
+
+#[test]
+fn latin_words_can_be_registered() {
+    let mut s = Session::new();
+    s.typ("Nu").start_registration();
+    s.key(Key::Eisu);
+    s.typ("Ab c");
+    s.key(Key::Backspace);
+    s.typ("d");
+    assert_eq!(s.preedit(), "[登録:ぬ]Ab d");
+    assert!(s.last.as_ref().unwrap().consumed);
+    s.typ("\n");
+    assert_eq!(s.take(), "Ab d");
+    assert_eq!(s.last.as_ref().unwrap().mode, Mode::Kana);
+}
+
+#[test]
+fn mode_change_from_outside_keeps_the_registration() {
+    let mut s = Session::new();
+    s.typ("Nu").start_registration();
+    s.typ("Ki ");
+    let out = s.engine.set_mode(Mode::Direct);
+    assert_eq!((out.commit.as_str(), out.mode), ("", Mode::Direct));
+    s.typ("x");
+    assert_eq!(s.preedit(), "[登録:ぬ]気x");
+}
+
+#[test]
+fn focus_loss_abandons_registration() {
+    let mut s = Session::new();
+    s.typ("Kiduke").start_registration();
+    s.typ("Ki ");
+    let out = s.engine.commit();
+    assert_eq!(out.commit, "きづけ");
+    assert!(out.preedit.is_empty());
+    s.typ("a");
+    assert_eq!(s.take(), "あ");
+}
+
+#[test]
+fn registration_does_not_nest_and_ignores_shortcuts() {
+    let mut s = Session::new();
+    s.typ("Nu").start_registration();
+    s.typ("Nu ").key(Key::Tab);
+    assert_eq!(s.preedit(), "[登録:ぬ]▼ぬ");
+    s.key(KeyEvent {
+        key: Key::Enter,
+        modifiers: Modifiers {
+            meta: true,
+            ..Default::default()
+        },
+    });
+    assert_eq!(s.preedit(), "[登録:ぬ]ぬ");
+    assert!(s.last.as_ref().unwrap().consumed);
+    assert_eq!(s.take(), "");
+}
+
+#[test]
+fn failure_to_save_is_reported_but_the_word_is_usable() {
+    let dir = std::env::temp_dir().join(format!("kizuki-engine-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let user = Arc::new(UserDictionary::at(dict(), &dir));
+    let mut s = Session::new();
+    s.engine = Engine::with_user_dictionary(user, Config::default());
+    s.typ("Nu").start_registration();
+    s.typ("Ki \n\n");
+    assert!(s.last.as_ref().unwrap().error.is_some());
+    assert_eq!(s.take(), "気");
+    s.typ("Nu ");
+    assert_eq!(s.preedit(), "▼気");
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn a_word_saved_under_several_classes_is_listed_once() {
+    let dir = std::env::temp_dir().join(format!("kizuki-classes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("user-dictionary.tsv");
+    std::fs::write(&path, "おくる\t送る\t名詞\nおくる\t送る\t五段ラ行\n").unwrap();
+    let mut s = Session::new();
+    let user = Arc::new(UserDictionary::at(dict(), &path));
+    s.engine = Engine::with_user_dictionary(user, Config::default());
+    s.typ("Okuru  ");
+    let list = s.list().unwrap().0;
+    assert_eq!(list[0], "送る");
+    assert_eq!(list.iter().filter(|c| *c == "送る").count(), 1, "{list:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

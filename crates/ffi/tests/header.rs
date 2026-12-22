@@ -39,7 +39,7 @@ fn header_matches_rust() {
         KizukiCandidate { text, key }
         KizukiOutput {
             consumed, mode, commit, preedit, preedit_len, candidates, candidates_len,
-            candidate_selected, candidate_position, candidate_total,
+            candidate_selected, candidate_position, candidate_total, error,
         }
     };
     expected.extend(constants![
@@ -55,6 +55,7 @@ fn header_matches_rust() {
         KIZUKI_KEY_RIGHT,
         KIZUKI_KEY_KANA,
         KIZUKI_KEY_EISU,
+        KIZUKI_KEY_TAB,
         KIZUKI_MODIFIER_CTRL,
         KIZUKI_MODIFIER_ALT,
         KIZUKI_MODIFIER_META,
@@ -63,6 +64,7 @@ fn header_matches_rust() {
         KIZUKI_SEGMENT_CONVERTED,
         KIZUKI_SEGMENT_COMPOSING,
         KIZUKI_SEGMENT_ROMAJI,
+        KIZUKI_SEGMENT_LABEL,
     ]);
 
     let mut source = String::from("#include \"kizuki.h\"\n");

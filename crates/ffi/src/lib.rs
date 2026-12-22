@@ -13,7 +13,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use kizuki_core::{
-    Config, Dictionary, Engine, Key, KeyEvent, Mode, Modifiers, Output, SegmentKind,
+    Config, Dictionary, Engine, Key, KeyEvent, Mode, Modifiers, Output, SegmentKind, UserDictionary,
 };
 
 pub const KIZUKI_KEY_OTHER: u32 = 0;
@@ -28,6 +28,7 @@ pub const KIZUKI_KEY_LEFT: u32 = 8;
 pub const KIZUKI_KEY_RIGHT: u32 = 9;
 pub const KIZUKI_KEY_KANA: u32 = 10;
 pub const KIZUKI_KEY_EISU: u32 = 11;
+pub const KIZUKI_KEY_TAB: u32 = 12;
 
 pub const KIZUKI_MODIFIER_CTRL: u32 = 1 << 0;
 pub const KIZUKI_MODIFIER_ALT: u32 = 1 << 1;
@@ -39,8 +40,9 @@ pub const KIZUKI_MODE_KANA: u32 = 1;
 pub const KIZUKI_SEGMENT_CONVERTED: u32 = 0;
 pub const KIZUKI_SEGMENT_COMPOSING: u32 = 1;
 pub const KIZUKI_SEGMENT_ROMAJI: u32 = 2;
+pub const KIZUKI_SEGMENT_LABEL: u32 = 3;
 
-pub struct KizukiDictionary(Arc<Dictionary>);
+pub struct KizukiDictionary(Arc<UserDictionary>);
 
 /// `raw` points into the other fields, which stay untouched until the next `publish`.
 pub struct KizukiEngine {
@@ -93,7 +95,13 @@ pub struct KizukiOutput {
     pub candidate_selected: usize,
     pub candidate_position: usize,
     pub candidate_total: usize,
+    pub error: KizukiStr,
 }
+
+const EMPTY: KizukiStr = KizukiStr {
+    ptr: ptr::null(),
+    len: 0,
+};
 
 impl From<&String> for KizukiStr {
     fn from(s: &String) -> Self {
@@ -118,6 +126,7 @@ impl From<KizukiKeyEvent> for KeyEvent {
             KIZUKI_KEY_RIGHT => Key::Right,
             KIZUKI_KEY_KANA => Key::Kana,
             KIZUKI_KEY_EISU => Key::Eisu,
+            KIZUKI_KEY_TAB => Key::Tab,
             _ => Key::Other,
         };
         KeyEvent {
@@ -144,6 +153,7 @@ impl KizukiEngine {
                     SegmentKind::Converted => KIZUKI_SEGMENT_CONVERTED,
                     SegmentKind::Composing => KIZUKI_SEGMENT_COMPOSING,
                     SegmentKind::Romaji => KIZUKI_SEGMENT_ROMAJI,
+                    SegmentKind::Label => KIZUKI_SEGMENT_LABEL,
                 },
             })
             .collect();
@@ -170,6 +180,7 @@ impl KizukiEngine {
             candidate_selected: list.map_or(0, |l| l.selected),
             candidate_position: list.map_or(0, |l| l.position),
             candidate_total: list.map_or(0, |l| l.total),
+            error: output.error.as_ref().map_or(EMPTY, Into::into),
         };
         &self.raw
     }
@@ -186,7 +197,10 @@ pub unsafe extern "C" fn kizuki_dictionary_load(
         .map_err(|e| e.to_string())
         .and_then(|p| Dictionary::load(Path::new(p)).map_err(|e| e.to_string()));
     match result {
-        Ok(dict) => Box::into_raw(Box::new(KizukiDictionary(Arc::new(dict)))),
+        Ok(dict) => {
+            let user = UserDictionary::in_memory(Arc::new(dict));
+            Box::into_raw(Box::new(KizukiDictionary(Arc::new(user))))
+        }
         Err(message) => {
             if !error.is_null() && error_size > 0 {
                 let len = message.floor_char_boundary(error_size - 1);
@@ -208,11 +222,25 @@ pub unsafe extern "C" fn kizuki_dictionary_free(dictionary: *mut KizukiDictionar
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn kizuki_dictionary_set_user_path(
+    dictionary: *mut KizukiDictionary,
+    path: *const c_char,
+) -> bool {
+    let dictionary = unsafe { &mut *dictionary };
+    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return false;
+    };
+    let dict = dictionary.0.dictionary().clone();
+    dictionary.0 = Arc::new(UserDictionary::at(dict, Path::new(path)));
+    true
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kizuki_engine_new(
     dictionary: *const KizukiDictionary,
 ) -> *mut KizukiEngine {
-    let dict = unsafe { &*dictionary }.0.clone();
-    let mut engine = Engine::new(dict, Config::default());
+    let user = unsafe { &*dictionary }.0.clone();
+    let mut engine = Engine::with_user_dictionary(user, Config::default());
     let output = engine.commit();
     let mut engine = Box::new(KizukiEngine {
         engine,
@@ -222,10 +250,7 @@ pub unsafe extern "C" fn kizuki_engine_new(
         raw: KizukiOutput {
             consumed: false,
             mode: KIZUKI_MODE_DIRECT,
-            commit: KizukiStr {
-                ptr: ptr::null(),
-                len: 0,
-            },
+            commit: EMPTY,
             preedit: ptr::null(),
             preedit_len: 0,
             candidates: ptr::null(),
@@ -233,6 +258,7 @@ pub unsafe extern "C" fn kizuki_engine_new(
             candidate_selected: 0,
             candidate_position: 0,
             candidate_total: 0,
+            error: EMPTY,
         },
     });
     engine.publish(output);

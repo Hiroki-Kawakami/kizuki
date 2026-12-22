@@ -8,12 +8,16 @@ use std::collections::{BinaryHeap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use kizuki_dict::Dictionary;
+use kizuki_dict::{Dictionary, UserDictionary, UserIndex};
 
 use crate::kana;
 
 const MAX_WORD_LEN: usize = 16;
 const UNKNOWN_COST: i32 = 20000;
+/// User words cost this much less than the cheapest dictionary word of the same reading, or than
+/// `USER_COST` when there is none.
+const USER_BONUS: i32 = 1000;
+const USER_COST: i32 = 5000;
 const MAX_CANDIDATES: usize = 64;
 const MAX_POPS: usize = 20000;
 const BOS_EOS: u16 = 0;
@@ -38,6 +42,7 @@ pub struct Word {
 
 pub struct Converter {
     dict: Arc<Dictionary>,
+    user: Arc<UserDictionary>,
     noun: Vec<bool>,
     unknown_pos: u16,
 }
@@ -91,12 +96,18 @@ impl Ord for State {
 
 impl Converter {
     pub fn new(dict: Arc<Dictionary>) -> Converter {
+        Converter::with_user_dictionary(Arc::new(UserDictionary::in_memory(dict)))
+    }
+
+    pub fn with_user_dictionary(user: Arc<UserDictionary>) -> Converter {
+        let dict = user.dictionary().clone();
         let noun = (0..dict.pos_count())
             .map(|i| dict.pos_feature(i as u16).starts_with("名詞"))
             .collect();
         let unknown_pos = dict.pos_id("名詞,一般,*,*,*,*,*").unwrap_or(BOS_EOS);
         Converter {
             dict,
+            user,
             noun,
             unknown_pos,
         }
@@ -106,22 +117,35 @@ impl Converter {
         &self.dict
     }
 
+    pub fn user_dictionary(&self) -> &UserDictionary {
+        &self.user
+    }
+
     /// Candidates for the first phrase of `reading`, best first. When the phrase is a run of nouns, only
     /// the first candidate covers the whole run and the rest cover its leading noun.
+    /// User words read exactly as `reading` in their dictionary form come before everything else.
     /// Each position in `hints` is where the kanji of a word must end and its okurigana begin.
     pub fn convert(&self, reading: &[char], hints: &[usize]) -> Vec<Candidate> {
         let n = reading.len();
         if n == 0 {
             return Vec::new();
         }
-        let lat = self.build_lattice(reading, hints);
+        let user = self.user.index();
+        let lat = self.build_lattice(reading, hints, &user);
+        let mut candidates = self.exact_user_words(&lat, reading, &user);
+        let mut seen: HashSet<(String, usize)> = HashSet::new();
+        candidates.retain(|c| seen.insert((c.surface.clone(), c.len)));
         let Some((best, _)) = self.paths(&lat, n, BOS_EOS, |_, _| true).next() else {
-            return vec![Candidate {
-                surface: reading.iter().collect(),
-                len: n,
-                cost: 0,
-                words: Vec::new(),
-            }];
+            let surface: String = reading.iter().collect();
+            if seen.insert((surface.clone(), n)) {
+                candidates.push(Candidate {
+                    surface,
+                    len: n,
+                    cost: 0,
+                    words: Vec::new(),
+                });
+            }
+            return candidates;
         };
 
         let node = |i: usize| &lat.nodes[best[i]];
@@ -131,8 +155,6 @@ impl Converter {
         let junction =
             (0..phrase_last).find(|&i| self.dict.is_boundary(node(i).rid, node(i + 1).lid));
 
-        let mut candidates = Vec::new();
-        let mut seen = HashSet::new();
         match junction {
             Some(i) => {
                 let compound = &best[..=phrase_last];
@@ -141,8 +163,9 @@ impl Converter {
                     .map_or(BOS_EOS, |&b| lat.nodes[b].lid);
                 let cost = self.path_cost(&lat, compound, right_lid);
                 let c = self.candidate(&lat, reading, compound, cost);
-                seen.insert((c.surface.clone(), c.len));
-                candidates.push(c);
+                if seen.insert((c.surface.clone(), c.len)) {
+                    candidates.push(c);
+                }
                 self.collect(
                     &lat,
                     reading,
@@ -167,6 +190,28 @@ impl Converter {
             }
         }
         candidates
+    }
+
+    fn exact_user_words(
+        &self,
+        lat: &Lattice,
+        reading: &[char],
+        user: &UserIndex,
+    ) -> Vec<Candidate> {
+        let key: String = reading.iter().collect();
+        user.get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.is_dictionary_form)
+            .filter_map(|e| {
+                let id = lat.starting_at[0].iter().copied().find(|&id| {
+                    let node = &lat.nodes[id];
+                    node.end == reading.len() && node.lid == e.pos && node.surface == e.surface
+                })?;
+                let cost = self.path_cost(lat, &[id], BOS_EOS);
+                Some(self.candidate(lat, reading, &[id], cost))
+            })
+            .collect()
     }
 
     fn collect(
@@ -195,7 +240,7 @@ impl Converter {
             && !(self.noun[a.rid as usize] && self.noun[b.lid as usize])
     }
 
-    fn build_lattice(&self, reading: &[char], hints: &[usize]) -> Lattice {
+    fn build_lattice(&self, reading: &[char], hints: &[usize], user: &UserIndex) -> Lattice {
         let n = reading.len();
         let mut lat = Lattice {
             nodes: Vec::new(),
@@ -203,9 +248,6 @@ impl Converter {
             ending_at: vec![Vec::new(); n + 1],
         };
         let add = |lat: &mut Lattice, node: Node| {
-            if !satisfies_hints(reading, &node, hints) {
-                return;
-            }
             let id = lat.nodes.len();
             lat.starting_at[node.start].push(id);
             lat.ending_at[node.end].push(id);
@@ -213,8 +255,33 @@ impl Converter {
         };
         for start in 0..n {
             let mut key = String::new();
-            for end in start + 1..=n.min(start + MAX_WORD_LEN) {
+            // User words may be longer than any dictionary word.
+            let limit = if user.is_empty() {
+                n.min(start + MAX_WORD_LEN)
+            } else {
+                n
+            };
+            for end in start + 1..=limit {
                 key.push(reading[end - 1]);
+                if let Some(entries) = user.get(&key) {
+                    let cheapest = self.dict.lookup(&key).map(|w| w.cost as i32).min();
+                    let cost = cheapest.unwrap_or(USER_COST).min(USER_COST) - USER_BONUS;
+                    for (i, e) in entries.iter().enumerate() {
+                        // Hints are not checked: a registered word must come up however it is typed.
+                        let node = Node {
+                            start,
+                            end,
+                            lid: e.pos,
+                            rid: e.pos,
+                            cost: cost + i as i32,
+                            surface: e.surface.clone(),
+                        };
+                        add(&mut lat, node);
+                    }
+                }
+                if end - start > MAX_WORD_LEN {
+                    continue;
+                }
                 for w in self.dict.lookup(&key) {
                     let node = Node {
                         start,
@@ -224,7 +291,9 @@ impl Converter {
                         cost: w.cost as i32,
                         surface: w.surface.to_owned(),
                     };
-                    add(&mut lat, node);
+                    if satisfies_hints(reading, &node, hints) {
+                        add(&mut lat, node);
+                    }
                 }
             }
             let unknown = Node {
@@ -235,7 +304,9 @@ impl Converter {
                 cost: UNKNOWN_COST,
                 surface: reading[start].to_string(),
             };
-            add(&mut lat, unknown);
+            if satisfies_hints(reading, &unknown, hints) {
+                add(&mut lat, unknown);
+            }
         }
         lat
     }

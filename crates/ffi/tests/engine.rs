@@ -73,6 +73,32 @@ fn converts_through_the_c_abi() {
 }
 
 #[test]
+fn registered_words_are_kept_in_the_user_file() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("user-dictionary.tsv");
+    let _ = std::fs::remove_file(&path);
+    let user_path = CString::new(path.to_str().unwrap()).unwrap();
+    unsafe {
+        let dict = kizuki_dictionary_load(dictionary_file().as_ptr(), ptr::null_mut(), 0);
+        assert!(kizuki_dictionary_set_user_path(dict, user_path.as_ptr()));
+        let engine = kizuki_engine_new(dict);
+        kizuki_dictionary_free(dict);
+        kizuki_engine_handle(engine, event(KIZUKI_KEY_CHAR, 'U'));
+        kizuki_engine_handle(engine, event(KIZUKI_KEY_SPACE, '\0'));
+        kizuki_engine_handle(engine, event(KIZUKI_KEY_TAB, '\0'));
+        let out = &*kizuki_engine_handle(engine, event(KIZUKI_KEY_CHAR, 'a'));
+        let preedit = std::slice::from_raw_parts(out.preedit, out.preedit_len);
+        assert_eq!(text(preedit[0].text), "[登録:う]");
+        assert_eq!(preedit[0].kind, KIZUKI_SEGMENT_LABEL);
+        let out = &*kizuki_engine_handle(engine, event(KIZUKI_KEY_ENTER, '\0'));
+        assert_eq!(text(out.commit), "あ");
+        assert_eq!(out.error.len, 0);
+        kizuki_engine_free(engine);
+    }
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.ends_with("\nう\tあ\t名詞\n"), "{saved}");
+}
+
+#[test]
 fn load_failure_reports_a_truncated_message() {
     let mut error = [1; 8];
     unsafe {

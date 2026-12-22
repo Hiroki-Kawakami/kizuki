@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use kizuki_dict::Dictionary;
+use kizuki_dict::{Dictionary, UserDictionary, UserWord, WordClass, infer_words};
 
 use crate::convert::{Candidate, Converter};
 use crate::kana;
@@ -19,13 +19,14 @@ pub enum Key {
     Enter,
     Backspace,
     Escape,
+    Tab,
     Up,
     Down,
     Left,
     Right,
     Kana,
     Eisu,
-    /// Any key without a meaning of its own here, such as Tab or a function key.
+    /// Any key without a meaning of its own here, such as a function key.
     Other,
 }
 
@@ -74,11 +75,39 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    fn page_start(&self, selected: usize) -> usize {
+        selected / self.select_keys.len() * self.select_keys.len()
+    }
+
+    /// The item that `key` picks on the page showing `selected`.
+    fn index_for(&self, key: char, selected: usize, total: usize) -> Option<usize> {
+        let offset = self.select_keys.iter().position(|&k| k == key)?;
+        Some(self.page_start(selected) + offset).filter(|&i| i < total)
+    }
+
+    fn page<T>(&self, selected: usize, all: &[T], text: impl Fn(&T) -> String) -> CandidateList {
+        let start = self.page_start(selected);
+        CandidateList {
+            items: all[start..]
+                .iter()
+                .zip(&self.select_keys)
+                .map(|(item, &key)| (key, text(item)))
+                .collect(),
+            selected: selected - start,
+            position: selected,
+            total: all.len(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentKind {
     Converted,
     Composing,
     Romaji,
+    /// Tells what the text after it is for. Not part of the input.
+    Label,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +134,8 @@ pub struct Output {
     pub preedit: Vec<PreeditSegment>,
     pub candidates: Option<CandidateList>,
     pub mode: Mode,
+    /// A problem with the user dictionary, for logging. Input goes on regardless.
+    pub error: Option<String>,
 }
 
 struct Composing {
@@ -127,22 +158,44 @@ enum State {
     Converting(Converting),
 }
 
+/// Input of a word to register. While it is open, `Engine::state` belongs to that input and what it
+/// commits goes to `surface`.
+struct Registration {
+    origin: Converting,
+    surface: String,
+    choices: Option<Choices>,
+}
+
+struct Choices {
+    words: Vec<UserWord>,
+    selected: usize,
+}
+
 pub struct Engine {
     converter: Converter,
     config: Config,
     mode: Mode,
     romaji: Romaji,
     state: State,
+    registration: Option<Registration>,
+    error: Option<String>,
 }
 
 impl Engine {
+    /// Registered words are kept in memory only.
     pub fn new(dict: Arc<Dictionary>, config: Config) -> Engine {
+        Engine::with_user_dictionary(Arc::new(UserDictionary::in_memory(dict)), config)
+    }
+
+    pub fn with_user_dictionary(user: Arc<UserDictionary>, config: Config) -> Engine {
         Engine {
-            converter: Converter::new(dict),
+            converter: Converter::with_user_dictionary(user),
             config,
             mode: Mode::Kana,
             romaji: Romaji::default(),
             state: State::Idle,
+            registration: None,
+            error: None,
         }
     }
 
@@ -152,13 +205,22 @@ impl Engine {
 
     pub fn handle(&mut self, event: KeyEvent) -> Output {
         let mut commit = String::new();
-        let consumed = self.dispatch(event, &mut commit);
+        let consumed = if self.registration.is_some() {
+            self.registering(event, &mut commit);
+            true
+        } else {
+            self.dispatch(event, &mut commit)
+        };
         self.output(consumed, commit)
     }
 
     /// Commits whatever is being composed, for when input ends without a key such as on focus loss.
+    /// A registration is abandoned and its reading committed.
     pub fn commit(&mut self) -> Output {
-        let commit = self.take_visible();
+        let mut commit = self.take_visible();
+        if let Some(r) = self.registration.take() {
+            commit = r.origin.reading.iter().collect();
+        }
         self.output(true, commit)
     }
 
@@ -166,7 +228,98 @@ impl Engine {
     pub fn set_mode(&mut self, mode: Mode) -> Output {
         let mut commit = String::new();
         self.switch_mode(mode, &mut commit);
+        if let Some(r) = &mut self.registration {
+            r.surface.push_str(&commit);
+            commit.clear();
+        }
         self.output(true, commit)
+    }
+
+    fn registering(&mut self, event: KeyEvent, commit: &mut String) {
+        if self.registration.as_ref().unwrap().choices.is_some() {
+            self.choosing(event, commit);
+            return;
+        }
+        let mut text = String::new();
+        let consumed = self.dispatch(event, &mut text);
+        let r = self.registration.as_mut().unwrap();
+        r.surface.push_str(&text);
+        if consumed || event.modifiers != Modifiers::default() {
+            return;
+        }
+        match event.key {
+            Key::Enter if r.surface.is_empty() => self.cancel_registration(),
+            Key::Enter => self.submit_registration(commit),
+            Key::Escape => self.cancel_registration(),
+            Key::Backspace => {
+                r.surface.pop();
+            }
+            Key::Space if !r.surface.is_empty() => r.surface.push(' '),
+            Key::Char(c) => r.surface.push(c),
+            _ => {}
+        }
+    }
+
+    fn cancel_registration(&mut self) {
+        if let Some(r) = self.registration.take() {
+            self.state = State::Converting(r.origin);
+            self.mode = Mode::Kana;
+        }
+    }
+
+    fn submit_registration(&mut self, commit: &mut String) {
+        let r = self.registration.as_mut().unwrap();
+        let reading: String = r.origin.reading.iter().collect();
+        let mut words = infer_words(&reading, &r.surface);
+        words.push(UserWord {
+            reading,
+            surface: r.surface.clone(),
+            class: WordClass::Noun,
+        });
+        if words.len() == 1 {
+            self.register(words.remove(0), commit);
+        } else {
+            r.choices = Some(Choices { words, selected: 0 });
+        }
+    }
+
+    fn choosing(&mut self, event: KeyEvent, commit: &mut String) {
+        let r = self.registration.as_mut().unwrap();
+        let choices = r.choices.as_mut().unwrap();
+        let last = choices.words.len() - 1;
+        let picked = match event.key {
+            _ if event.modifiers != Modifiers::default() => None,
+            Key::Space | Key::Down => {
+                choices.selected = (choices.selected + 1).min(last);
+                None
+            }
+            Key::Up => {
+                choices.selected = choices.selected.saturating_sub(1);
+                None
+            }
+            Key::Escape | Key::Backspace => {
+                r.choices = None;
+                return;
+            }
+            Key::Enter => Some(choices.selected),
+            Key::Char(ch) => self.config.index_for(ch, choices.selected, last + 1),
+            _ => None,
+        };
+        if let Some(i) = picked {
+            let word = choices.words.swap_remove(i);
+            self.register(word, commit);
+        }
+    }
+
+    /// Commits the text as it was typed, which may be a conjugated form of `word`.
+    fn register(&mut self, word: UserWord, commit: &mut String) {
+        if let Some(r) = self.registration.take() {
+            commit.push_str(&r.surface);
+        }
+        self.mode = Mode::Kana;
+        if let Err(e) = self.converter.user_dictionary().add(word) {
+            self.error = Some(e.to_string());
+        }
     }
 
     fn switch_mode(&mut self, mode: Mode, commit: &mut String) {
@@ -276,7 +429,8 @@ impl Engine {
             Key::Space => {
                 c.reading.extend(self.romaji.flush().chars());
                 if !c.reading.is_empty() {
-                    self.state = State::Converting(self.convert(c.reading, c.hints));
+                    let converting = self.convert(c.reading, c.hints);
+                    self.state = State::Converting(converting);
                     return true;
                 }
             }
@@ -304,8 +458,15 @@ impl Engine {
 
     fn converting(&mut self, mut c: Converting, key: Key, commit: &mut String) -> bool {
         let last = c.candidates.len() - 1;
-        let page_size = self.config.select_keys.len();
         match key {
+            Key::Tab if self.registration.is_none() => {
+                self.registration = Some(Registration {
+                    origin: c,
+                    surface: String::new(),
+                    choices: None,
+                });
+                return true;
+            }
             Key::Space | Key::Down => {
                 c.selected = (c.selected + 1).min(last);
                 if !c.list_open {
@@ -315,15 +476,7 @@ impl Engine {
             }
             Key::Up => c.selected = c.selected.saturating_sub(1),
             Key::Char(ch) if c.list_open && self.config.select_keys.contains(&ch) => {
-                let page_start = c.selected / page_size * page_size;
-                let index = page_start
-                    + self
-                        .config
-                        .select_keys
-                        .iter()
-                        .position(|&k| k == ch)
-                        .unwrap();
-                if index <= last {
+                if let Some(index) = self.config.index_for(ch, c.selected, last + 1) {
                     c.selected = index;
                     self.commit_selected(c, commit);
                     return true;
@@ -355,7 +508,10 @@ impl Engine {
         true
     }
 
-    fn convert(&self, reading: Vec<char>, hints: Vec<usize>) -> Converting {
+    fn convert(&mut self, reading: Vec<char>, hints: Vec<usize>) -> Converting {
+        if let Err(e) = self.converter.user_dictionary().refresh() {
+            self.error = Some(e.to_string());
+        }
         let effective: Vec<usize> = hints
             .iter()
             .copied()
@@ -406,9 +562,25 @@ impl Engine {
         text
     }
 
-    fn output(&self, consumed: bool, commit: String) -> Output {
+    fn output(&mut self, consumed: bool, commit: String) -> Output {
         let mut preedit = Vec::new();
         let mut candidates = None;
+        if let Some(r) = &self.registration {
+            let reading: String = r.origin.reading.iter().collect();
+            preedit.push(PreeditSegment {
+                text: format!("[登録:{reading}]"),
+                kind: SegmentKind::Label,
+            });
+            if !r.surface.is_empty() {
+                preedit.push(PreeditSegment {
+                    text: r.surface.clone(),
+                    kind: SegmentKind::Composing,
+                });
+            }
+            if let Some(c) = &r.choices {
+                candidates = Some(self.config.page(c.selected, &c.words, UserWord::describe));
+            }
+        }
         let pending = self.romaji.pending();
         match &self.state {
             State::Idle => {}
@@ -434,19 +606,8 @@ impl Engine {
                     });
                 }
                 if c.list_open {
-                    let page_size = self.config.select_keys.len();
-                    let page_start = c.selected / page_size * page_size;
-                    let items = c.candidates[page_start..]
-                        .iter()
-                        .zip(&self.config.select_keys)
-                        .map(|(cand, &k)| (k, cand.surface.clone()))
-                        .collect();
-                    candidates = Some(CandidateList {
-                        items,
-                        selected: c.selected - page_start,
-                        position: c.selected,
-                        total: c.candidates.len(),
-                    });
+                    let surface = |c: &Candidate| c.surface.clone();
+                    candidates = Some(self.config.page(c.selected, &c.candidates, surface));
                 }
             }
         }
@@ -462,6 +623,7 @@ impl Engine {
             preedit,
             candidates,
             mode: self.mode,
+            error: self.error.take(),
         }
     }
 }

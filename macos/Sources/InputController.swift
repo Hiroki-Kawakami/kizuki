@@ -69,6 +69,9 @@ final class InputController: IMKInputController {
     }
 
     private func apply(_ output: EngineOutput, to client: IMKTextInput) {
+        if !output.error.isEmpty {
+            NSLog("kizuki: user dictionary: %@", output.error)
+        }
         if !output.commit.isEmpty {
             client.insertText(output.commit, replacementRange: Self.noReplacement)
             hasMarkedText = false
@@ -102,10 +105,17 @@ final class InputController: IMKInputController {
 
     private static func markedText(_ preedit: [PreeditSegment]) -> NSAttributedString {
         let text = NSMutableAttributedString()
+        var clause = 0
+        var previous: PreeditSegment.Kind?
         for segment in preedit {
-            let converted = segment.kind == .converted
-            let clause = converted || preedit.first?.kind != .converted ? 0 : 1
-            let underline: NSUnderlineStyle = converted ? .thick : .single
+            // Pending romaji belongs to the input it follows.
+            if let previous, previous != segment.kind,
+                segment.kind != .romaji || previous == .label
+            {
+                clause += 1
+            }
+            previous = segment.kind
+            let underline: NSUnderlineStyle = segment.kind == .converted ? .thick : .single
             text.append(
                 NSAttributedString(
                     string: segment.text,

@@ -16,4 +16,4 @@ pub use engine::{
     CandidateList, Config, Engine, Key, KeyEvent, Mode, Modifiers, Output, PreeditSegment,
     SegmentKind,
 };
-pub use kizuki_dict::Dictionary;
+pub use kizuki_dict::{Dictionary, UserDictionary};

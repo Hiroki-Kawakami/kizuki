@@ -19,6 +19,7 @@ extension KizukiKeyEvent {
         case kVK_Return, kVK_ANSI_KeypadEnter: key = KizukiKey(KIZUKI_KEY_ENTER)
         case kVK_Delete: key = KizukiKey(KIZUKI_KEY_BACKSPACE)
         case kVK_Escape: key = KizukiKey(KIZUKI_KEY_ESCAPE)
+        case kVK_Tab: key = KizukiKey(KIZUKI_KEY_TAB)
         case kVK_UpArrow: key = KizukiKey(KIZUKI_KEY_UP)
         case kVK_DownArrow: key = KizukiKey(KIZUKI_KEY_DOWN)
         case kVK_LeftArrow: key = KizukiKey(KIZUKI_KEY_LEFT)

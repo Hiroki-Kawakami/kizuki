@@ -23,11 +23,17 @@ final class ConversionDictionary {
             return nil
         }
         self.handle = handle
+        if !kizuki_dictionary_set_user_path(handle, Self.userDictionaryPath) {
+            NSLog("kizuki: cannot use %@", Self.userDictionaryPath)
+        }
     }
 
     deinit {
         kizuki_dictionary_free(handle)
     }
+
+    private static let userDictionaryPath = URL.applicationSupportDirectory
+        .appending(path: "Kizuki/user-dictionary.tsv").path(percentEncoded: false)
 }
 
 enum InputMode {
@@ -40,6 +46,7 @@ struct PreeditSegment {
         case converted
         case composing
         case romaji
+        case label
     }
 
     let text: String
@@ -59,6 +66,7 @@ struct EngineOutput {
     let commit: String
     let preedit: [PreeditSegment]
     let candidates: CandidateList?
+    let error: String
 }
 
 final class Engine {
@@ -91,6 +99,7 @@ extension EngineOutput {
         consumed = raw.consumed
         mode = Int(raw.mode) == Int(KIZUKI_MODE_DIRECT) ? .direct : .kana
         commit = String(raw.commit)
+        error = String(raw.error)
         preedit = UnsafeBufferPointer(start: raw.preedit, count: raw.preedit_len).map {
             PreeditSegment(text: String($0.text), kind: PreeditSegment.Kind($0.kind))
         }
@@ -112,6 +121,7 @@ extension PreeditSegment.Kind {
         switch Int(raw) {
         case Int(KIZUKI_SEGMENT_CONVERTED): self = .converted
         case Int(KIZUKI_SEGMENT_ROMAJI): self = .romaji
+        case Int(KIZUKI_SEGMENT_LABEL): self = .label
         default: self = .composing
         }
     }

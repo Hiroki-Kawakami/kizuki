@@ -4,12 +4,16 @@
  */
 
 mod binary;
+mod conjugation;
 mod mozc;
 mod segmenter;
+mod user;
 
 use std::fmt;
 
+pub use conjugation::{UserWord, WordClass, infer_words};
 pub use mozc::MozcSources;
+pub use user::{UserDictionary, UserEntry, UserIndex};
 
 #[derive(Debug)]
 pub enum Error {
