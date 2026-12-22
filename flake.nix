@@ -10,7 +10,10 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+        mozcData = import ./nix/mozc-data.nix { inherit pkgs; };
       in {
+        packages.mozc-data = mozcData;
+
         devShells.default = pkgs.mkShell {
           packages = [
             pkgs.cargo
@@ -20,6 +23,7 @@
             pkgs.rust-analyzer
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          KIZUKI_MOZC_DIR = "${mozcData}";
         };
       }
     );

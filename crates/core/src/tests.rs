@@ -1,0 +1,377 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Hiroki Kawakami
+ */
+
+use std::sync::Arc;
+
+use kizuki_dict::{Dictionary, MozcSources};
+
+use crate::*;
+
+const POS: &[&str] = &[
+    "BOS/EOS,*,*,*,*,*,*",
+    "名詞,一般,*,*,*,*,*",
+    "名詞,サ変接続,*,*,*,*,*",
+    "名詞,副詞可能,*,*,*,*,*",
+    "動詞,自立,*,*,五段・ワ行促音便,連用タ接続,*",
+    "動詞,自立,*,*,サ変・スル,基本形,する",
+    "助詞,接続助詞,*,*,*,*,て",
+    "助詞,係助詞,*,*,*,*,は",
+    "形容詞,自立,*,*,形容詞・イイ,基本形,*",
+    "助動詞,*,*,*,特殊・デス,基本形,です",
+    "感動詞,*,*,*,*,*,*",
+    "名詞,接尾,一般,*,*,*,*",
+];
+
+const SEGMENTER: &str = "\
+* ^(助詞|助動詞) false
+^名詞,(一般|サ変接続|形容動詞語幹|副詞可能) ^動詞,自立,*,*,サ変・スル,* false
+* ^名詞,接尾 false
+* ^形容詞,自立 true
+* ^動詞,自立 true
+* ^名詞 true
+* * true
+";
+
+const WORDS: &str = "\
+あっ\t4\t4\t2278\t会っ
+あっ\t4\t4\t1781\t合っ
+あっ\t10\t10\t3000\tあっ
+て\t6\t6\t0\tて
+て\t1\t1\t5000\t手
+あ\t1\t1\t8000\t亜
+きょう\t3\t3\t1500\t今日
+きょう\t1\t1\t3000\t京
+は\t7\t7\t0\tは
+は\t1\t1\t6000\t葉
+いい\t8\t8\t1000\tいい
+いい\t8\t8\t1500\t良い
+てんき\t1\t1\t2000\t天気
+です\t9\t9\t0\tです
+しぜん\t1\t1\t2000\t自然
+しぜん\t1\t1\t6000\t至善
+げんご\t1\t1\t2000\t言語
+げんご\t1\t1\t5000\t原語
+ようい\t2\t2\t2000\t用意
+ようい\t1\t1\t2500\t容易
+する\t5\t5\t500\tする
+さん\t11\t11\t1000\tさん
+";
+
+fn dict() -> Arc<Dictionary> {
+    let id_def: String = POS
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("{i} {p}\n"))
+        .collect();
+    let n = POS.len();
+    let connection = format!("{n}\n{}", "100\n".repeat(n * n));
+    let src = MozcSources {
+        id_def,
+        connection,
+        segmenter: SEGMENTER.into(),
+        dictionaries: vec![WORDS.into()],
+    };
+    Arc::new(Dictionary::from_mozc(&src).unwrap())
+}
+
+fn convert(reading: &str, hints: &[usize]) -> Vec<(String, usize)> {
+    let chars: Vec<char> = reading.chars().collect();
+    Converter::new(dict())
+        .convert(&chars, hints)
+        .into_iter()
+        .map(|c| (c.surface, c.len))
+        .collect()
+}
+
+fn surfaces(cands: &[(String, usize)]) -> Vec<&str> {
+    cands.iter().map(|(s, _)| s.as_str()).collect()
+}
+
+#[test]
+fn okurigana_is_inferred_from_inflected_entries() {
+    let c = convert("あって", &[]);
+    assert_eq!(surfaces(&c)[..2], ["合って", "会って"]);
+    assert!(c.iter().all(|(_, len)| *len == 3));
+}
+
+#[test]
+fn okurigana_hint_keeps_words_whose_kanji_end_there() {
+    let c = convert("あって", &[1]);
+    assert_eq!(surfaces(&c)[..2], ["合って", "会って"]);
+    assert!(!surfaces(&c).contains(&"あって"));
+}
+
+#[test]
+fn only_the_first_phrase_is_converted() {
+    let c = convert("きょうはいいてんきです", &[]);
+    assert_eq!(c[0], ("今日は".into(), 4));
+    assert!(c.iter().all(|(_, len)| *len == 4));
+    assert!(surfaces(&c).contains(&"京は"));
+}
+
+#[test]
+fn suru_verbs_stay_in_one_phrase() {
+    let c = convert("よういする", &[]);
+    assert_eq!(c[0], ("用意する".into(), 5));
+    assert!(surfaces(&c).contains(&"容易する"));
+}
+
+#[test]
+fn noun_run_is_one_candidate_followed_by_the_leading_noun() {
+    let c = convert("しぜんげんご", &[]);
+    assert_eq!(c[0], ("自然言語".into(), 6));
+    assert_eq!(c[1], ("自然".into(), 3));
+    assert_eq!(c[2], ("至善".into(), 3));
+    assert!(!surfaces(&c).contains(&"自然原語"));
+}
+
+#[test]
+fn suffix_is_not_a_noun_junction() {
+    let c = convert("しぜんさん", &[]);
+    assert_eq!(c[0], ("自然さん".into(), 5));
+    assert!(c.iter().all(|(_, len)| *len == 5));
+}
+
+#[test]
+fn unknown_reading_falls_back_to_kana() {
+    assert_eq!(convert("ぬ", &[]), [("ぬ".to_string(), 1)]);
+}
+
+struct Session {
+    engine: Engine,
+    committed: String,
+    last: Option<Output>,
+}
+
+impl Session {
+    fn new() -> Session {
+        Session {
+            engine: Engine::new(dict(), Config::default()),
+            committed: String::new(),
+            last: None,
+        }
+    }
+
+    fn key(&mut self, key: impl Into<KeyEvent>) -> &mut Self {
+        let out = self.engine.handle(key.into());
+        self.committed.push_str(&out.commit);
+        self.last = Some(out);
+        self
+    }
+
+    fn typ(&mut self, keys: &str) -> &mut Self {
+        for c in keys.chars() {
+            let key = match c {
+                ' ' => Key::Space,
+                '\n' => Key::Enter,
+                _ => Key::Char(c),
+            };
+            self.key(key);
+        }
+        self
+    }
+
+    fn preedit(&self) -> String {
+        self.last
+            .as_ref()
+            .unwrap()
+            .preedit
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect()
+    }
+
+    fn list(&self) -> Option<(Vec<String>, usize)> {
+        let list = self.last.as_ref().unwrap().candidates.as_ref()?;
+        Some((
+            list.items.iter().map(|(_, s)| s.clone()).collect(),
+            list.selected,
+        ))
+    }
+
+    fn take(&mut self) -> String {
+        std::mem::take(&mut self.committed)
+    }
+}
+
+#[test]
+fn romaji_commits_kana_directly() {
+    let mut s = Session::new();
+    s.typ("kyouha,");
+    assert_eq!(s.take(), "きょうは、");
+    s.typ("kon");
+    assert_eq!(s.preedit(), "n");
+    s.typ("nnichiha");
+    assert_eq!(s.take(), "こんにちは");
+}
+
+#[test]
+fn uppercase_starts_composition_and_marks_okurigana() {
+    let mut s = Session::new();
+    s.typ("Atte");
+    assert_eq!(s.preedit(), "▽あって");
+    s.key(Key::Escape);
+    s.typ("AtTe");
+    assert_eq!(s.preedit(), "▽あ*って");
+    s.key(Key::Escape);
+    s.typ("KanJi");
+    assert_eq!(s.preedit(), "▽かん*じ");
+    assert_eq!(s.take(), "");
+}
+
+#[test]
+fn space_converts_then_opens_list_and_advances() {
+    let mut s = Session::new();
+    s.typ("Atte ");
+    assert_eq!(s.preedit(), "▼合って");
+    assert_eq!(s.list(), None);
+    s.typ(" ");
+    let (items, selected) = s.list().unwrap();
+    assert_eq!(items[..2], ["合って", "会って"]);
+    assert_eq!(selected, 1);
+    s.key(Key::Up);
+    assert_eq!(s.list().unwrap().1, 0);
+    s.key(Key::Down);
+    s.typ("\n");
+    assert_eq!(s.take(), "会って");
+    assert_eq!(s.preedit(), "");
+}
+
+#[test]
+fn select_key_picks_from_the_list() {
+    let mut s = Session::new();
+    s.typ("Atte  1");
+    assert_eq!(s.take(), "合って");
+}
+
+#[test]
+fn digit_before_list_commits_and_types() {
+    let mut s = Session::new();
+    s.typ("Atte 1");
+    assert_eq!(s.take(), "合って1");
+}
+
+#[test]
+fn typing_after_conversion_commits_first() {
+    let mut s = Session::new();
+    s.typ("Atte ka");
+    assert_eq!(s.take(), "合ってか");
+}
+
+#[test]
+fn remaining_phrases_stay_composing() {
+    let mut s = Session::new();
+    s.typ("Kyouhaiitenkidesu ");
+    assert_eq!(s.preedit(), "▼今日は▽いいてんきです");
+    s.typ("\n");
+    assert_eq!(s.take(), "今日は");
+    assert_eq!(s.preedit(), "▽いいてんきです");
+    s.typ(" ");
+    assert_eq!(s.preedit(), "▼いい▽てんきです");
+    s.typ("\n \n");
+    assert_eq!(s.take(), "いい天気です");
+    assert_eq!(s.preedit(), "");
+}
+
+#[test]
+fn second_space_splits_a_noun_run() {
+    let mut s = Session::new();
+    s.typ("Shizengengo ");
+    assert_eq!(s.preedit(), "▼自然言語");
+    s.typ(" ");
+    assert_eq!(s.preedit(), "▼自然▽げんご");
+    assert_eq!(s.list().unwrap().0[..2], ["自然言語", "自然"]);
+    s.typ("\n");
+    assert_eq!(s.take(), "自然");
+    assert_eq!(s.preedit(), "▽げんご");
+}
+
+#[test]
+fn q_commits_katakana() {
+    let mut s = Session::new();
+    s.typ("Atteq");
+    assert_eq!(s.take(), "アッテ");
+    s.typ("Atte q");
+    assert_eq!(s.take(), "アッテ");
+}
+
+#[test]
+fn q_and_shift_q_outside_composition() {
+    let mut s = Session::new();
+    s.typ("q");
+    assert_eq!(s.take(), "");
+    assert_eq!(s.preedit(), "");
+    s.typ("Qatte");
+    assert_eq!(s.preedit(), "▽あって");
+}
+
+#[test]
+fn escape_and_backspace_step_back() {
+    let mut s = Session::new();
+    s.typ("Atte ");
+    s.key(Key::Escape);
+    assert_eq!(s.preedit(), "▽あって");
+    s.typ(" ");
+    s.key(Key::Backspace);
+    assert_eq!(s.preedit(), "▽あって");
+    s.key(Key::Backspace)
+        .key(Key::Backspace)
+        .key(Key::Backspace);
+    assert_eq!(s.preedit(), "▽");
+    s.key(Key::Backspace);
+    assert_eq!(s.preedit(), "");
+    assert_eq!(s.take(), "");
+}
+
+#[test]
+fn escape_closes_list_first() {
+    let mut s = Session::new();
+    s.typ("Atte  ");
+    s.key(Key::Escape);
+    assert_eq!(s.list(), None);
+    assert_eq!(s.preedit(), "▼会って");
+}
+
+#[test]
+fn mode_keys() {
+    let mut s = Session::new();
+    s.typ("Atte");
+    s.key(Key::Eisu);
+    assert_eq!(s.take(), "あって");
+    assert_eq!(s.last.as_ref().unwrap().mode, Mode::Direct);
+    s.typ("a");
+    assert!(!s.last.as_ref().unwrap().consumed);
+    s.key(Key::Kana).key(Key::Kana).typ("a");
+    assert_eq!(s.take(), "あ");
+}
+
+#[test]
+fn modified_keys_commit_and_pass_through() {
+    let mut s = Session::new();
+    s.typ("Atte");
+    let out = s.engine.handle(KeyEvent {
+        key: Key::Char('c'),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    });
+    assert!(!out.consumed);
+    assert_eq!(out.commit, "あって");
+}
+
+#[test]
+fn keys_without_composition_pass_through() {
+    let mut s = Session::new();
+    for key in [
+        Key::Space,
+        Key::Enter,
+        Key::Backspace,
+        Key::Escape,
+        Key::Left,
+    ] {
+        assert!(!s.key(key).last.as_ref().unwrap().consumed);
+    }
+}

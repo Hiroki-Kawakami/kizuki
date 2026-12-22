@@ -2,3 +2,18 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Hiroki Kawakami
  */
+
+mod convert;
+mod engine;
+mod kana;
+mod romaji;
+
+#[cfg(test)]
+mod tests;
+
+pub use convert::{Candidate, Converter, Word};
+pub use engine::{
+    CandidateList, Config, Engine, Key, KeyEvent, Mode, Modifiers, Output, PreeditSegment,
+    SegmentKind,
+};
+pub use kizuki_dict::Dictionary;
