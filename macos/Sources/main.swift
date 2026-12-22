@@ -20,6 +20,9 @@ if CommandLine.arguments.dropFirst().first == "register" {
     exit(registerInputSource())
 }
 
+// Loaded here so that the first key press does not wait for it.
+_ = ConversionDictionary.shared
+
 guard let connectionName = Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String,
     let server = IMKServer(name: connectionName, bundleIdentifier: Bundle.main.bundleIdentifier)
 else {

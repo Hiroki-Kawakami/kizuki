@@ -25,6 +25,8 @@ pub enum Key {
     Right,
     Kana,
     Eisu,
+    /// Any key without a meaning of its own here, such as Tab or a function key.
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -154,15 +156,34 @@ impl Engine {
         self.output(consumed, commit)
     }
 
+    /// Commits whatever is being composed, for when input ends without a key such as on focus loss.
+    pub fn commit(&mut self) -> Output {
+        let commit = self.take_visible();
+        self.output(true, commit)
+    }
+
+    /// Switches the mode without a key press. Leaving kana mode commits whatever is being composed.
+    pub fn set_mode(&mut self, mode: Mode) -> Output {
+        let mut commit = String::new();
+        self.switch_mode(mode, &mut commit);
+        self.output(true, commit)
+    }
+
+    fn switch_mode(&mut self, mode: Mode, commit: &mut String) {
+        if mode == Mode::Direct {
+            commit.push_str(&self.take_visible());
+        }
+        self.mode = mode;
+    }
+
     fn dispatch(&mut self, event: KeyEvent, commit: &mut String) -> bool {
         match event.key {
             Key::Kana => {
-                self.mode = Mode::Kana;
+                self.switch_mode(Mode::Kana, commit);
                 return true;
             }
             Key::Eisu => {
-                commit.push_str(&self.take_visible());
-                self.mode = Mode::Direct;
+                self.switch_mode(Mode::Direct, commit);
                 return true;
             }
             _ => {}

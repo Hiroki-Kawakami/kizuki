@@ -348,6 +348,42 @@ fn mode_keys() {
 }
 
 #[test]
+fn set_mode_commits_only_when_leaving_kana() {
+    let mut s = Session::new();
+    s.typ("Atte");
+    let out = s.engine.set_mode(Mode::Kana);
+    assert_eq!(out.commit, "");
+    assert_eq!(out.preedit[0].text, "▽あって");
+    let out = s.engine.set_mode(Mode::Direct);
+    assert_eq!(out.commit, "あって");
+    assert_eq!(out.mode, Mode::Direct);
+    assert!(out.preedit.is_empty());
+}
+
+#[test]
+fn commit_ends_composition_without_a_key() {
+    let mut s = Session::new();
+    s.typ("Kyouhaiitenkidesu ");
+    let out = s.engine.commit();
+    assert_eq!(out.commit, "今日はいいてんきです");
+    assert!(out.preedit.is_empty());
+    assert_eq!(out.mode, Mode::Kana);
+    assert_eq!(s.engine.commit().commit, "");
+}
+
+#[test]
+fn other_keys_pass_through_only_when_idle() {
+    let mut s = Session::new();
+    assert!(!s.key(Key::Other).last.as_ref().unwrap().consumed);
+    s.typ("Atte");
+    assert!(s.key(Key::Other).last.as_ref().unwrap().consumed);
+    assert_eq!(s.preedit(), "▽あって");
+    s.typ(" ");
+    assert!(s.key(Key::Other).last.as_ref().unwrap().consumed);
+    assert_eq!(s.preedit(), "▼合って");
+}
+
+#[test]
 fn modified_keys_commit_and_pass_through() {
     let mut s = Session::new();
     s.typ("Atte");

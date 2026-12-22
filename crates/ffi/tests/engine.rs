@@ -1,0 +1,84 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Hiroki Kawakami
+ */
+
+use std::ffi::{CStr, CString};
+use std::path::Path;
+use std::ptr;
+
+use kizuki_dict::{Dictionary, MozcSources};
+use kizuki_ffi::*;
+
+fn dictionary_file() -> CString {
+    let src = MozcSources {
+        id_def: "0 BOS/EOS,*,*,*,*,*,*\n1 名詞,一般,*,*,*,*,*\n".into(),
+        connection: "2\n0\n0\n0\n0\n".into(),
+        segmenter: "* * true\n".into(),
+        dictionaries: vec!["かき\t1\t1\t300\t牡蠣\nかき\t1\t1\t500\t柿\n".into()],
+    };
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine.dict");
+    Dictionary::from_mozc(&src).unwrap().save(&path).unwrap();
+    CString::new(path.to_str().unwrap()).unwrap()
+}
+
+unsafe fn text(s: KizukiStr) -> String {
+    let bytes = unsafe { std::slice::from_raw_parts(s.ptr, s.len) };
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn event(key: u32, character: char) -> KizukiKeyEvent {
+    KizukiKeyEvent {
+        key,
+        character: character as u32,
+        modifiers: 0,
+    }
+}
+
+#[test]
+fn converts_through_the_c_abi() {
+    unsafe {
+        let dict = kizuki_dictionary_load(dictionary_file().as_ptr(), ptr::null_mut(), 0);
+        assert!(!dict.is_null());
+        let engine = kizuki_engine_new(dict);
+        kizuki_dictionary_free(dict);
+
+        for c in "Kaki".chars() {
+            kizuki_engine_handle(engine, event(KIZUKI_KEY_CHAR, c));
+        }
+        kizuki_engine_handle(engine, event(KIZUKI_KEY_SPACE, '\0'));
+        let out = &*kizuki_engine_handle(engine, event(KIZUKI_KEY_SPACE, '\0'));
+        assert!(out.consumed);
+        assert_eq!(out.mode, KIZUKI_MODE_KANA);
+        let preedit = std::slice::from_raw_parts(out.preedit, out.preedit_len);
+        assert_eq!(preedit.len(), 1);
+        assert_eq!(text(preedit[0].text), "▼柿");
+        assert_eq!(preedit[0].kind, KIZUKI_SEGMENT_CONVERTED);
+        let candidates = std::slice::from_raw_parts(out.candidates, out.candidates_len);
+        assert_eq!(text(candidates[0].text), "牡蠣");
+        assert_eq!(candidates[1].key, '2' as u32);
+        assert_eq!(out.candidate_selected, 1);
+        assert_eq!(out.candidate_total, candidates.len());
+
+        let out = &*kizuki_engine_commit(engine);
+        assert_eq!(text(out.commit), "柿");
+        assert_eq!((out.preedit_len, out.candidates_len), (0, 0));
+
+        let out = &*kizuki_engine_set_mode(engine, KIZUKI_MODE_DIRECT);
+        assert_eq!(out.mode, KIZUKI_MODE_DIRECT);
+        let out = &*kizuki_engine_handle(engine, event(KIZUKI_KEY_CHAR, 'a'));
+        assert!(!out.consumed);
+        kizuki_engine_free(engine);
+    }
+}
+
+#[test]
+fn load_failure_reports_a_truncated_message() {
+    let mut error = [1; 8];
+    unsafe {
+        let dict =
+            kizuki_dictionary_load(c"/nonexistent".as_ptr(), error.as_mut_ptr(), error.len());
+        assert!(dict.is_null());
+        assert_eq!(CStr::from_ptr(error.as_ptr()).to_bytes().len(), 7);
+    }
+}

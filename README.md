@@ -27,7 +27,8 @@ Built dictionaries are derived from the Mozc data and are not committed.
 
 ### macOS
 
-The macOS integration is built with the local Xcode toolchain, inside or outside the nix shell.
+The macOS integration is built with the local Xcode toolchain and links the engine built in the nix shell.
+`macos/build.sh` works inside or outside the shell. It bundles `target/kizuki.dict`, building it if it does not exist.
 
 ```
 macos/build.sh     # builds target/macos/Kizuki.app

@@ -26,4 +26,5 @@ name = "kizuki-ffi"
 version = "0.1.0"
 dependencies = [
  "kizuki-core",
+ "kizuki-dict",
 ]

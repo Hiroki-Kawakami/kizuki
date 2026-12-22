@@ -9,3 +9,6 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 kizuki-core.workspace = true
+
+[dev-dependencies]
+kizuki-dict.workspace = true

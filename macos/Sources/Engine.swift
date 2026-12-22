@@ -1,0 +1,124 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Hiroki Kawakami
+ */
+
+import Foundation
+
+final class ConversionDictionary {
+    static let shared: ConversionDictionary? = {
+        guard let path = Bundle.main.path(forResource: "kizuki", ofType: "dict") else {
+            NSLog("kizuki: kizuki.dict is not in the bundle")
+            return nil
+        }
+        return ConversionDictionary(path: path)
+    }()
+
+    fileprivate let handle: OpaquePointer
+
+    private init?(path: String) {
+        var error = [CChar](repeating: 0, count: 256)
+        guard let handle = kizuki_dictionary_load(path, &error, error.count) else {
+            NSLog("kizuki: failed to load %@: %@", path, String(cString: error))
+            return nil
+        }
+        self.handle = handle
+    }
+
+    deinit {
+        kizuki_dictionary_free(handle)
+    }
+}
+
+enum InputMode {
+    case direct
+    case kana
+}
+
+struct PreeditSegment {
+    enum Kind {
+        case converted
+        case composing
+        case romaji
+    }
+
+    let text: String
+    let kind: Kind
+}
+
+struct CandidateList {
+    let items: [(key: String, text: String)]
+    let selected: Int
+    let position: Int
+    let total: Int
+}
+
+struct EngineOutput {
+    let consumed: Bool
+    let mode: InputMode
+    let commit: String
+    let preedit: [PreeditSegment]
+    let candidates: CandidateList?
+}
+
+final class Engine {
+    private let handle: OpaquePointer
+
+    init(dictionary: ConversionDictionary) {
+        handle = kizuki_engine_new(dictionary.handle)
+    }
+
+    deinit {
+        kizuki_engine_free(handle)
+    }
+
+    func handle(_ event: KizukiKeyEvent) -> EngineOutput {
+        EngineOutput(kizuki_engine_handle(handle, event).pointee)
+    }
+
+    func commit() -> EngineOutput {
+        EngineOutput(kizuki_engine_commit(handle).pointee)
+    }
+
+    func setMode(_ mode: InputMode) -> EngineOutput {
+        let raw = mode == .direct ? KIZUKI_MODE_DIRECT : KIZUKI_MODE_KANA
+        return EngineOutput(kizuki_engine_set_mode(handle, KizukiMode(raw)).pointee)
+    }
+}
+
+extension EngineOutput {
+    fileprivate init(_ raw: KizukiOutput) {
+        consumed = raw.consumed
+        mode = Int(raw.mode) == Int(KIZUKI_MODE_DIRECT) ? .direct : .kana
+        commit = String(raw.commit)
+        preedit = UnsafeBufferPointer(start: raw.preedit, count: raw.preedit_len).map {
+            PreeditSegment(text: String($0.text), kind: PreeditSegment.Kind($0.kind))
+        }
+        candidates =
+            raw.candidates_len == 0
+            ? nil
+            : CandidateList(
+                items: UnsafeBufferPointer(start: raw.candidates, count: raw.candidates_len).map {
+                    (key: Unicode.Scalar($0.key).map(String.init) ?? "", text: String($0.text))
+                },
+                selected: raw.candidate_selected,
+                position: raw.candidate_position,
+                total: raw.candidate_total)
+    }
+}
+
+extension PreeditSegment.Kind {
+    fileprivate init(_ raw: KizukiSegmentKind) {
+        switch Int(raw) {
+        case Int(KIZUKI_SEGMENT_CONVERTED): self = .converted
+        case Int(KIZUKI_SEGMENT_ROMAJI): self = .romaji
+        default: self = .composing
+        }
+    }
+}
+
+extension String {
+    fileprivate init(_ raw: KizukiStr) {
+        self.init(decoding: UnsafeBufferPointer(start: raw.ptr, count: raw.len), as: UTF8.self)
+    }
+}
