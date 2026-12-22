@@ -221,12 +221,154 @@ fn uppercase_starts_composition_and_marks_okurigana() {
     s.typ("Atte");
     assert_eq!(s.preedit(), "▽あって");
     s.key(Key::Escape);
-    s.typ("AtTe");
-    assert_eq!(s.preedit(), "▽あ*って");
+    s.typ("AtT");
+    assert_eq!(s.preedit(), "▽あ*っt");
+    s.key(Key::Backspace).key(Key::Backspace);
+    assert_eq!(s.preedit(), "▽あ*");
     s.key(Key::Escape);
-    s.typ("KanJi");
-    assert_eq!(s.preedit(), "▽かん*じ");
+    s.typ("KanJ");
+    assert_eq!(s.preedit(), "▽かん*j");
     assert_eq!(s.take(), "");
+}
+
+#[test]
+fn okurigana_starts_conversion() {
+    let mut s = Session::new();
+    s.typ("AtTe");
+    assert_eq!(s.preedit(), "▼合って");
+    assert_eq!(s.list(), None);
+    s.typ(" ");
+    assert_eq!(s.preedit(), "▼会って");
+    assert_eq!(s.list().unwrap().1, 1);
+    s.typ("ka");
+    assert_eq!(s.take(), "会ってか");
+}
+
+#[test]
+fn kana_after_okurigana_is_converted_together_until_a_new_word_or_punctuation() {
+    let mut s = Session::new();
+    s.typ("AtTa");
+    assert_eq!(s.preedit(), "▼合った");
+    s.typ("n");
+    assert_eq!(s.preedit(), "▼合ったn");
+    s.typ("u,");
+    assert_eq!(s.take(), "合ったぬ、");
+    assert_eq!(s.preedit(), "");
+    s.typ("AtTeKi ");
+    assert_eq!(s.take(), "合って");
+    assert_eq!(s.preedit(), "▼気");
+    s.key(Key::Escape).key(Key::Escape);
+    s.typ("AtTen\n");
+    assert_eq!(s.take(), "合ってん");
+    assert_eq!(s.preedit(), "");
+    s.typ("AtTen");
+    assert_eq!(s.engine.commit().commit, "合ってん");
+    s.typ("AtTeq");
+    assert_eq!(s.take(), "アッテ");
+}
+
+#[test]
+fn stepping_back_from_okurigana() {
+    let mut s = Session::new();
+    s.typ("AtTete");
+    s.key(Key::Backspace);
+    assert_eq!(s.preedit(), "▼合って");
+    s.typ("t").key(Key::Backspace);
+    assert_eq!(s.preedit(), "▼合って");
+    s.key(Key::Backspace).key(Key::Backspace);
+    assert_eq!(s.preedit(), "▽あ*");
+    s.typ("tta");
+    assert_eq!(s.preedit(), "▼合った");
+    s.key(Key::Escape);
+    assert_eq!(s.preedit(), "▽あ*った");
+    // Escape means that conversion was not wanted.
+    s.typ("te");
+    assert_eq!(s.preedit(), "▽あ*ったて");
+}
+
+#[test]
+fn hinted_word_is_converted_once_the_words_before_it_are_committed() {
+    let mut s = Session::new();
+    s.typ("KyouhaatTe");
+    assert_eq!(s.preedit(), "▼今日は▽あ*って");
+    s.typ("\n");
+    assert_eq!(s.take(), "今日は");
+    assert_eq!(s.preedit(), "▼合って");
+    s.typ("ha\n");
+    assert_eq!(s.take(), "合っては");
+
+    s.typ("KyouhaatTe.");
+    assert_eq!(s.take(), "今日は");
+    assert_eq!(s.preedit(), "▼合って。");
+    s.typ(" ka");
+    assert_eq!(s.take(), "会って。か");
+}
+
+#[test]
+fn uppercase_does_not_commit_words_before_the_one_being_typed() {
+    let mut s = Session::new();
+    for (start, shown, pending, converted) in [
+        ("KyouhaA", "▼今日はあ", "▼今日は▽あ*t", "▼今日は▽あ*って"),
+        (
+            "KyouhakiA",
+            "▼今日は▽き*あ",
+            "▼今日は▽き*あ*t",
+            "▼今日は▽き*あ*って",
+        ),
+    ] {
+        s.typ(start);
+        assert_eq!(s.preedit(), shown);
+        s.typ("T");
+        assert_eq!(s.preedit(), pending);
+        s.typ("te");
+        assert_eq!(s.preedit(), converted);
+        s.key(Key::Backspace).key(Key::Backspace).typ("tte");
+        assert_eq!(s.preedit(), converted);
+        assert_eq!(s.take(), "");
+        s.key(Key::Escape).key(Key::Escape);
+    }
+}
+
+#[test]
+fn letters_leave_the_rest_composing() {
+    let mut s = Session::new();
+    s.typ("Kyouhaiitenki desu");
+    assert_eq!(s.take(), "今日は");
+    assert_eq!(s.preedit(), "▽いいてんきです");
+}
+
+#[test]
+fn punctuation_stays_at_the_end_of_the_rest() {
+    let mut s = Session::new();
+    s.typ("Kyouhaiitenkidesu .");
+    assert_eq!(s.take(), "今日は");
+    assert_eq!(s.preedit(), "▼いい▽てんきです。");
+    s.typ("\n");
+    assert_eq!(s.preedit(), "▼天気です。");
+    s.typ("\n");
+    assert_eq!(s.take(), "いい天気です。");
+    assert_eq!(s.preedit(), "");
+}
+
+#[test]
+fn left_and_right_turn_pages() {
+    let config = Config {
+        select_keys: vec!['1', '2'],
+        ..Config::default()
+    };
+    let mut s = Session::new();
+    s.engine = Engine::new(dict(), config);
+    s.typ("Shizengengo ").key(Key::Right);
+    assert_eq!(s.list(), None);
+    s.typ(" ").key(Key::Right);
+    assert_eq!(s.list().unwrap(), (vec!["至善".into()], 0));
+    s.key(Key::Right);
+    assert_eq!(s.list().unwrap(), (vec!["至善".into()], 0));
+    s.key(Key::Left);
+    assert_eq!(s.list().unwrap().1, 0);
+    assert_eq!(s.list().unwrap().0, ["自然言語", "自然"]);
+    s.key(Key::Left);
+    assert_eq!(s.list().unwrap().0, ["自然言語", "自然"]);
 }
 
 #[test]
@@ -269,18 +411,20 @@ fn typing_after_conversion_commits_first() {
 }
 
 #[test]
-fn remaining_phrases_stay_composing() {
+fn enter_goes_through_the_phrases() {
     let mut s = Session::new();
     s.typ("Kyouhaiitenkidesu ");
     assert_eq!(s.preedit(), "▼今日は▽いいてんきです");
     s.typ("\n");
     assert_eq!(s.take(), "今日は");
-    assert_eq!(s.preedit(), "▽いいてんきです");
-    s.typ(" ");
     assert_eq!(s.preedit(), "▼いい▽てんきです");
-    s.typ("\n \n");
+    s.typ("\n\n");
     assert_eq!(s.take(), "いい天気です");
     assert_eq!(s.preedit(), "");
+    s.typ("Kyouhaiitenkidesu \n").key(Key::Escape);
+    assert_eq!(s.preedit(), "▽いいてんきです");
+    s.typ("\n");
+    assert_eq!(s.take(), "今日はいいてんきです");
 }
 
 #[test]
@@ -291,9 +435,10 @@ fn second_space_splits_a_noun_run() {
     s.typ(" ");
     assert_eq!(s.preedit(), "▼自然▽げんご");
     assert_eq!(s.list().unwrap().0[..2], ["自然言語", "自然"]);
-    s.typ("\n");
+    s.typ("2");
     assert_eq!(s.take(), "自然");
-    assert_eq!(s.preedit(), "▽げんご");
+    assert_eq!(s.preedit(), "▼言語");
+    assert_eq!(s.list(), None);
 }
 
 #[test]

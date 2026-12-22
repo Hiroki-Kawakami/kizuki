@@ -18,6 +18,10 @@ const UNKNOWN_COST: i32 = 20000;
 /// `USER_COST` when there is none.
 const USER_BONUS: i32 = 1000;
 const USER_COST: i32 = 5000;
+/// For a word that starts in kanji right at a hint, where okurigana was expected.
+const HINT_KANJI_AFTER_COST: i32 = 10000;
+/// For a word whose kanji ends before the hint rather than at it.
+const HINT_EARLY_KANJI_COST: i32 = 3000;
 const MAX_CANDIDATES: usize = 64;
 const MAX_POPS: usize = 20000;
 const BOS_EOS: u16 = 0;
@@ -124,7 +128,8 @@ impl Converter {
     /// Candidates for the first phrase of `reading`, best first. When the phrase is a run of nouns, only
     /// the first candidate covers the whole run and the rest cover its leading noun.
     /// User words read exactly as `reading` in their dictionary form come before everything else.
-    /// Each position in `hints` is where the kanji of a word must end and its okurigana begin.
+    /// Each position in `hints` is where okurigana begins, less than the length of `reading`. Candidates
+    /// with only kana after it come first, and among them kanji ending right there is preferred.
     pub fn convert(&self, reading: &[char], hints: &[usize]) -> Vec<Candidate> {
         let n = reading.len();
         if n == 0 {
@@ -135,6 +140,7 @@ impl Converter {
         let mut candidates = self.exact_user_words(&lat, reading, &user);
         let mut seen: HashSet<(String, usize)> = HashSet::new();
         candidates.retain(|c| seen.insert((c.surface.clone(), c.len)));
+        let registered = candidates.len();
         let Some((best, _)) = self.paths(&lat, n, BOS_EOS, |_, _| true).next() else {
             let surface: String = reading.iter().collect();
             if seen.insert((surface.clone(), n)) {
@@ -189,6 +195,7 @@ impl Converter {
                 );
             }
         }
+        candidates[registered..].sort_by_key(|c| has_kanji_after_hint(c, hints));
         candidates
     }
 
@@ -283,7 +290,7 @@ impl Converter {
                     continue;
                 }
                 for w in self.dict.lookup(&key) {
-                    let node = Node {
+                    let mut node = Node {
                         start,
                         end,
                         lid: w.lid,
@@ -291,12 +298,13 @@ impl Converter {
                         cost: w.cost as i32,
                         surface: w.surface.to_owned(),
                     };
-                    if satisfies_hints(reading, &node, hints) {
+                    if let Some(extra) = hint_cost(reading, &node, hints) {
+                        node.cost += extra;
                         add(&mut lat, node);
                     }
                 }
             }
-            let unknown = Node {
+            let mut unknown = Node {
                 start,
                 end: start + 1,
                 lid: self.unknown_pos,
@@ -304,7 +312,8 @@ impl Converter {
                 cost: UNKNOWN_COST,
                 surface: reading[start].to_string(),
             };
-            if satisfies_hints(reading, &unknown, hints) {
+            if let Some(extra) = hint_cost(reading, &unknown, hints) {
+                unknown.cost += extra;
                 add(&mut lat, unknown);
             }
         }
@@ -431,19 +440,79 @@ impl Converter {
     }
 }
 
-fn satisfies_hints(reading: &[char], node: &Node, hints: &[usize]) -> bool {
-    hints.iter().all(|&p| {
-        if !(node.start < p && p <= node.end) {
-            return true;
+/// The extra cost of using `node` under `hints`, or None if it cannot be used.
+fn hint_cost(reading: &[char], node: &Node, hints: &[usize]) -> Option<i32> {
+    let mut cost = 0;
+    for &p in hints {
+        let has_own_hint = hints.iter().any(|&q| node.start < q && q <= node.end);
+        if node.start == p && !has_own_hint && !is_kana_as_read(reading, node) {
+            cost += HINT_KANJI_AFTER_COST;
         }
-        let r = &reading[node.start..node.end];
-        let s: Vec<char> = node.surface.chars().map(kana::to_hiragana).collect();
-        let shared = r
+        if !(node.start < p && p <= node.end) {
+            continue;
+        }
+        let word = &reading[node.start..node.end];
+        let kanji_end = node.start + kanji_len(word, &node.surface);
+        // Kana leading up to the hint needs kanji before it, and katakana is not okurigana.
+        if kanji_end == 0 || (kanji_end == node.start && !is_kana_as_read(reading, node)) {
+            return None;
+        }
+        if kanji_end > p {
+            // No extra cost, which would split 話し合う in two. Sorting puts it below 話しあう.
+            if !has_kana_after_kanji(&node.surface, reading[p]) {
+                return None;
+            }
+        } else if kanji_end < p {
+            cost += HINT_EARLY_KANJI_COST;
+        }
+    }
+    Some(cost)
+}
+
+/// The length of `reading` without the kana that `surface` ends in.
+fn kanji_len(reading: &[char], surface: &str) -> usize {
+    let surface: Vec<char> = surface.chars().map(kana::to_hiragana).collect();
+    let shared = reading
+        .iter()
+        .rev()
+        .zip(surface.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    reading.len() - shared
+}
+
+/// Whether `kana` comes right after kanji, as り does in 取り出す.
+fn has_kana_after_kanji(surface: &str, kana: char) -> bool {
+    let is_hiragana = |c: char| ('ぁ'..='ん').contains(&c);
+    surface
+        .chars()
+        .zip(surface.chars().skip(1))
+        .any(|(a, b)| !is_hiragana(a) && b == kana)
+}
+
+fn is_kana_as_read(reading: &[char], node: &Node) -> bool {
+    node.surface
+        .chars()
+        .eq(reading[node.start..node.end].iter().copied())
+}
+
+/// Whether anything but kana follows a hint without a hint of its own.
+fn has_kanji_after_hint(candidate: &Candidate, hints: &[usize]) -> bool {
+    let Some(&first) = hints.iter().min() else {
+        return false;
+    };
+    let mut start = 0;
+    candidate.words.iter().any(|w| {
+        let reading: Vec<char> = w.reading.chars().collect();
+        let word_start = start;
+        start += reading.len();
+        let hint = hints
             .iter()
-            .rev()
-            .zip(s.iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        node.end - shared == p
+            .filter(|&&p| word_start < p && p <= start)
+            .max();
+        match hint {
+            Some(&p) => word_start + kanji_len(&reading, &w.surface) > p,
+            None => word_start >= first && w.surface != w.reading,
+        }
     })
 }

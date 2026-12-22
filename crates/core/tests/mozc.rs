@@ -40,6 +40,7 @@ fn convert(conv: &Converter, input: &str) -> Vec<(String, usize)> {
 fn mozc_dictionary() {
     let Some(conv) = converter() else { return };
     dictionary_words(&conv);
+    okurigana_hints(&conv);
     user_words(&conv);
 }
 
@@ -104,6 +105,35 @@ fn user_words(conv: &Converter) {
     }
     // Other words sharing the start of the reading are not taken over.
     assert_eq!(convert(conv, "きづきました")[0].0, "気づきました");
+}
+
+fn okurigana_hints(conv: &Converter) {
+    for (reading, expected) in [
+        ("おくら*ない", "送らない"),
+        ("おく*らない", "送らない"),
+        ("おく*ら", "送ら"),
+        ("たべられ*ない", "食べられない"),
+        ("た*べられない", "食べられない"),
+        ("おこな*う", "行う"),
+        ("にほんご*が", "日本語が"),
+        ("うつく*しい", "美しい"),
+        ("よ*んで", "読んで"),
+    ] {
+        let c = convert(conv, reading);
+        assert_eq!(c[0].0, expected, "{reading}: {:?}", &c[..c.len().min(8)]);
+    }
+    for (reading, kana, kanji) in [
+        ("と*りだす", "取りだす", "取り出す"),
+        ("はな*しあう", "話しあう", "話し合う"),
+    ] {
+        let c = convert(conv, reading);
+        let position = |s: &str| c.iter().position(|(c, _)| c == s);
+        assert!(
+            position(kana).is_some() && position(kana) < position(kanji),
+            "{reading}: {c:?}"
+        );
+    }
+    assert_eq!(convert(conv, "はな*しあ*う")[0].0, "話し合う");
 }
 
 fn dictionary_words(conv: &Converter) {

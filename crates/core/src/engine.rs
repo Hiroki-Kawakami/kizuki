@@ -86,6 +86,18 @@ impl Config {
         Some(self.page_start(selected) + offset).filter(|&i| i < total)
     }
 
+    /// The first item of the next or previous page, or `selected` when there is no such page.
+    fn turn_page(&self, selected: usize, total: usize, forward: bool) -> usize {
+        let start = self.page_start(selected);
+        let size = self.select_keys.len();
+        let target = if forward {
+            Some(start + size).filter(|&i| i < total)
+        } else {
+            start.checked_sub(size)
+        };
+        target.unwrap_or(selected)
+    }
+
     fn page<T>(&self, selected: usize, all: &[T], text: impl Fn(&T) -> String) -> CandidateList {
         let start = self.page_start(selected);
         CandidateList {
@@ -138,9 +150,12 @@ pub struct Output {
     pub error: Option<String>,
 }
 
+#[derive(Default)]
 struct Composing {
     reading: Vec<char>,
     hints: Vec<usize>,
+    /// The first kana after the last hint has not been typed yet; it will start conversion.
+    awaits_okurigana: bool,
 }
 
 struct Converting {
@@ -150,12 +165,39 @@ struct Converting {
     selected: usize,
     spaces: usize,
     list_open: bool,
+    /// Started by okurigana rather than Space.
+    by_okurigana: bool,
+    /// Kana typed next extends the reading. Ends once a candidate is chosen.
+    growing: bool,
 }
 
 enum State {
     Idle,
     Composing(Composing),
     Converting(Converting),
+}
+
+impl Converting {
+    /// Whether what follows the selected candidate is to be left as it is: okurigana typed as such, or
+    /// punctuation.
+    fn rest_is_kana(&self) -> bool {
+        let len = self.candidates[self.selected].len;
+        (self.by_okurigana && len >= self.last_hint())
+            || self.reading[len..].iter().all(|&c| is_punctuation(c))
+    }
+
+    /// Whether the selected candidate extends into the last okurigana.
+    fn has_okurigana(&self) -> bool {
+        self.candidates[self.selected].len > self.last_hint()
+    }
+
+    fn last_hint(&self) -> usize {
+        self.hints.iter().max().copied().unwrap_or(0)
+    }
+}
+
+fn is_punctuation(c: char) -> bool {
+    "、。,.!?".contains(c)
 }
 
 /// Input of a word to register. While it is open, `Engine::state` belongs to that input and what it
@@ -297,6 +339,11 @@ impl Engine {
                 choices.selected = choices.selected.saturating_sub(1);
                 None
             }
+            Key::Left | Key::Right => {
+                let forward = event.key == Key::Right;
+                choices.selected = self.config.turn_page(choices.selected, last + 1, forward);
+                None
+            }
             Key::Escape | Key::Backspace => {
                 r.choices = None;
                 return;
@@ -361,19 +408,13 @@ impl Engine {
         match key {
             Key::Char('Q') => {
                 commit.push_str(&self.romaji.flush());
-                self.state = State::Composing(Composing {
-                    reading: Vec::new(),
-                    hints: Vec::new(),
-                });
+                self.state = State::Composing(Composing::default());
                 true
             }
             Key::Char('q') => true,
             Key::Char(c) if c.is_ascii_uppercase() => {
                 commit.push_str(&self.romaji.flush());
-                let mut comp = Composing {
-                    reading: Vec::new(),
-                    hints: Vec::new(),
-                };
+                let mut comp = Composing::default();
                 comp.reading
                     .extend(self.romaji.push(c.to_ascii_lowercase()).chars());
                 self.state = State::Composing(comp);
@@ -411,17 +452,15 @@ impl Engine {
                 return true;
             }
             Key::Char(ch) if ch.is_ascii_uppercase() => {
-                let lower = ch.to_ascii_lowercase();
-                let mut hint = c.reading.len();
-                if self.romaji.pending() == "n" && !"aiueoyn'".contains(lower) {
-                    hint += 1;
-                }
-                if hint > 0 && !c.hints.contains(&hint) {
-                    c.hints.push(hint);
-                }
-                c.reading.extend(self.romaji.push(lower).chars());
+                let kana = self.push_hinted(ch, c.reading.len(), &mut c.hints);
+                c.reading.extend(kana.chars());
+                c.awaits_okurigana = !c.hints.is_empty();
+                return self.composed(c);
             }
-            Key::Char(ch) if Romaji::accepts(ch) => c.reading.extend(self.romaji.push(ch).chars()),
+            Key::Char(ch) if Romaji::accepts(ch) => {
+                c.reading.extend(self.romaji.push(ch).chars());
+                return self.composed(c);
+            }
             Key::Char(ch) => {
                 c.reading.extend(self.romaji.flush().chars());
                 c.reading.push(ch);
@@ -445,6 +484,7 @@ impl Engine {
                 }
                 let len = c.reading.len();
                 c.hints.retain(|&p| p <= len);
+                c.awaits_okurigana = c.hints.contains(&len);
             }
             Key::Escape => {
                 self.romaji.clear();
@@ -456,7 +496,100 @@ impl Engine {
         true
     }
 
+    /// Types an uppercase letter after `len` kana, adding a hint there. Returns the kana it completes.
+    fn push_hinted(&mut self, ch: char, len: usize, hints: &mut Vec<usize>) -> String {
+        let lower = ch.to_ascii_lowercase();
+        let mut hint = len;
+        if self.romaji.pending() == "n" && !"aiueoyn'".contains(lower) {
+            hint += 1;
+        }
+        if hint > 0 && !hints.contains(&hint) {
+            hints.push(hint);
+        }
+        self.romaji.push(lower)
+    }
+
+    /// Starts conversion if `c` has just received its first okurigana.
+    fn composed(&mut self, c: Composing) -> bool {
+        let has_okurigana = c.hints.iter().max().is_some_and(|&p| c.reading.len() > p);
+        // A pending sequence means that the kana so far is only っ or ん.
+        self.state = if c.awaits_okurigana && has_okurigana && self.romaji.pending().is_empty() {
+            State::Converting(self.convert_growing(c.reading, c.hints))
+        } else {
+            State::Composing(c)
+        };
+        true
+    }
+
+    fn convert_growing(&mut self, reading: Vec<char>, hints: Vec<usize>) -> Converting {
+        Converting {
+            by_okurigana: true,
+            growing: true,
+            list_open: false,
+            ..self.convert(reading, hints)
+        }
+    }
+
+    fn growing(&mut self, mut c: Converting, key: Key, commit: &mut String) -> bool {
+        match key {
+            // The candidate is of an earlier word than the one being typed.
+            Key::Char(ch) if ch != 'Q' && ch.is_ascii_uppercase() && !c.has_okurigana() => {
+                let kana = self.push_hinted(ch, c.reading.len(), &mut c.hints);
+                if !kana.is_empty() {
+                    c.reading.extend(kana.chars());
+                    c = self.convert_growing(c.reading, c.hints);
+                }
+            }
+            Key::Char(ch) if ch != 'q' && (ch.is_ascii_lowercase() || "'-".contains(ch)) => {
+                let kana = self.romaji.push(ch);
+                if !kana.is_empty() {
+                    c.reading.extend(kana.chars());
+                    c = self.convert_growing(c.reading, c.hints);
+                }
+            }
+            Key::Backspace => {
+                if self.romaji.pop() {
+                    self.state = State::Converting(c);
+                    return true;
+                }
+                c.reading.pop();
+                let len = c.reading.len();
+                c.hints.retain(|&p| p <= len);
+                if c.hints.iter().all(|&p| p == len) {
+                    self.state = State::Composing(Composing {
+                        reading: c.reading,
+                        hints: c.hints,
+                        awaits_okurigana: true,
+                    });
+                    return true;
+                }
+                c = self.convert_growing(c.reading, c.hints);
+            }
+            Key::Space | Key::Down | Key::Up | Key::Tab | Key::Escape => {
+                let kana = self.romaji.flush();
+                if !kana.is_empty() {
+                    c.reading.extend(kana.chars());
+                    c = self.convert_growing(c.reading, c.hints);
+                }
+                c.growing = false;
+                return self.converting(c, key, commit);
+            }
+            Key::Enter | Key::Char(_) => {
+                // Not converted again, so that what is committed is what was shown.
+                c.reading.extend(self.romaji.flush().chars());
+                c.growing = false;
+                return self.converting(c, key, commit);
+            }
+            _ => {}
+        }
+        self.state = State::Converting(c);
+        true
+    }
+
     fn converting(&mut self, mut c: Converting, key: Key, commit: &mut String) -> bool {
+        if c.growing {
+            return self.growing(c, key, commit);
+        }
         let last = c.candidates.len() - 1;
         match key {
             Key::Tab if self.registration.is_none() => {
@@ -475,10 +608,15 @@ impl Engine {
                 }
             }
             Key::Up => c.selected = c.selected.saturating_sub(1),
+            Key::Left | Key::Right if c.list_open => {
+                let forward = key == Key::Right;
+                c.selected = self.config.turn_page(c.selected, last + 1, forward);
+            }
             Key::Char(ch) if c.list_open && self.config.select_keys.contains(&ch) => {
                 if let Some(index) = self.config.index_for(ch, c.selected, last + 1) {
                     c.selected = index;
                     self.commit_selected(c, commit);
+                    self.convert_rest("");
                     return true;
                 }
             }
@@ -486,12 +624,19 @@ impl Engine {
                 commit.push_str(&kana::to_katakana(&c.reading.iter().collect::<String>()));
                 return true;
             }
-            Key::Char(_) => {
+            Key::Char(ch) => {
                 self.commit_selected(c, commit);
+                if is_punctuation(ch) && matches!(self.state, State::Composing(_)) {
+                    let punctuation = self.romaji.push(ch);
+                    self.convert_rest(&punctuation);
+                    return true;
+                }
+                // Letters leave the rest unconverted: the next one would commit a candidate barely seen.
                 return self.dispatch(key.into(), commit);
             }
             Key::Enter => {
                 self.commit_selected(c, commit);
+                self.convert_rest("");
                 return true;
             }
             Key::Escape if c.list_open => c.list_open = false,
@@ -499,6 +644,7 @@ impl Engine {
                 self.state = State::Composing(Composing {
                     reading: c.reading,
                     hints: c.hints,
+                    awaits_okurigana: false,
                 });
                 return true;
             }
@@ -525,13 +671,17 @@ impl Engine {
             selected: 0,
             spaces: 1,
             list_open: self.config.list_on_space <= 1,
+            by_okurigana: false,
+            growing: false,
         }
     }
 
     fn commit_selected(&mut self, c: Converting, commit: &mut String) {
         let cand = &c.candidates[c.selected];
         commit.push_str(&cand.surface);
-        if cand.len < c.reading.len() {
+        if c.rest_is_kana() {
+            commit.extend(&c.reading[cand.len..]);
+        } else if cand.len < c.reading.len() {
             let len = cand.len;
             self.state = State::Composing(Composing {
                 reading: c.reading[len..].to_vec(),
@@ -541,8 +691,32 @@ impl Engine {
                     .filter(|&&p| p > len)
                     .map(|&p| p - len)
                     .collect(),
+                awaits_okurigana: false,
             });
         }
+    }
+
+    /// Converts what `commit_selected` left, if anything, with `punctuation` after it.
+    fn convert_rest(&mut self, punctuation: &str) {
+        let mut c = match std::mem::replace(&mut self.state, State::Idle) {
+            State::Composing(c) => c,
+            state => {
+                self.state = state;
+                return;
+            }
+        };
+        c.reading.extend(punctuation.chars());
+        let len = c.reading.iter().rposition(|&ch| !is_punctuation(ch));
+        let tail = c.reading.split_off(len.map_or(0, |i| i + 1));
+        let has_okurigana = c.hints.iter().max().is_some_and(|&p| c.reading.len() > p);
+        let mut converting = if has_okurigana {
+            self.convert_growing(c.reading, c.hints)
+        } else {
+            self.convert(c.reading, c.hints)
+        };
+        converting.growing &= tail.is_empty();
+        converting.reading.extend(tail);
+        self.state = State::Converting(converting);
     }
 
     fn take_visible(&mut self) -> String {
@@ -557,6 +731,7 @@ impl Engine {
                 let cand = &c.candidates[c.selected];
                 text.push_str(&cand.surface);
                 text.extend(c.reading[cand.len..].iter());
+                text.push_str(&self.romaji.flush());
             }
         }
         text
@@ -597,11 +772,13 @@ impl Engine {
                     kind: SegmentKind::Converted,
                 });
                 if cand.len < c.reading.len() {
+                    let rest = &c.reading[cand.len..];
                     preedit.push(PreeditSegment {
-                        text: format!(
-                            "▽{}",
-                            with_hints(&c.reading[cand.len..], &c.hints, cand.len)
-                        ),
+                        text: if c.rest_is_kana() {
+                            rest.iter().collect()
+                        } else {
+                            format!("▽{}", with_hints(rest, &c.hints, cand.len))
+                        },
                         kind: SegmentKind::Composing,
                     });
                 }
