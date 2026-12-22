@@ -25,7 +25,17 @@ cargo run --release -p kizuki-cli -- keys target/kizuki.dict      # key sequence
 
 Built dictionaries are derived from the Mozc data and are not committed.
 
-The macOS integration is built with the local Xcode toolchain, outside the nix shell.
+### macOS
+
+The macOS integration is built with the local Xcode toolchain, inside or outside the nix shell.
+
+```
+macos/build.sh     # builds target/macos/Kizuki.app
+macos/install.sh   # installs it to ~/Library/Input Methods, registers and restarts it
+```
+
+After the first install, add Kizuki in System Settings > Keyboard > Input Sources, then log out and back in;
+macOS does not launch a newly added input method until the next login. Later installs take effect immediately.
 
 ## Layout
 
@@ -35,6 +45,7 @@ crates/
   dict/    dictionary loading and building
   ffi/     C ABI for the OS integrations
   cli/     command line tool for trying conversions and evaluation
+macos/     macOS input method (InputMethodKit)
 docs/
   design.md
 ```
