@@ -187,6 +187,38 @@ fn uses_are_saved_and_read_back() {
 }
 
 #[test]
+fn logging_can_be_switched_for_existing_engines() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("log");
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = CString::new(dir.to_str().unwrap()).unwrap();
+    unsafe {
+        let dict = kizuki_dictionary_load(dictionary_file().as_ptr(), ptr::null_mut(), 0);
+        kizuki_dictionary_set_logging(dict, true);
+        assert!(kizuki_dictionary_set_log_path(dict, path.as_ptr()));
+        let engine = kizuki_engine_new(dict);
+        for (enabled, kana) in [(false, 'a'), (true, 'i'), (false, 'u')] {
+            kizuki_dictionary_set_logging(dict, enabled);
+            kizuki_engine_handle(engine, event(KIZUKI_KEY_CHAR, kana));
+            kizuki_engine_handle(engine, event(KIZUKI_KEY_ENTER, '\0'));
+        }
+        kizuki_engine_free(engine);
+        kizuki_dictionary_free(dict);
+    }
+    let mut text = String::new();
+    for _ in 0..100 {
+        if let Some(file) = std::fs::read_dir(&dir).ok().and_then(|mut d| d.next()) {
+            text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        }
+        if !text.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("\"text\":\"い\""), "{text}");
+}
+
+#[test]
 fn load_failure_reports_a_truncated_message() {
     let mut error = [1; 8];
     unsafe {

@@ -21,6 +21,19 @@ pub(crate) fn stamp(path: &Path) -> Result<Option<Stamp>, Error> {
     }
 }
 
+/// Creates the file and its directory when needed. Only the user can read a new file.
+pub(crate) fn append(path: &Path, text: &str) -> Result<(), Error> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())?;
+    Ok(())
+}
+
 /// Replaces the content of a file, creating it and its directory when needed. Only the user can read a
 /// file created as `private`.
 pub(crate) fn replace(path: &Path, text: &str, private: bool) -> Result<(), Error> {

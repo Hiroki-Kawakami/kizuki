@@ -27,10 +27,10 @@ const SYMBOL_READING: &str = "";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Context {
-    rid: u16,
-    word: Option<HistoryWord>,
+    pub(crate) rid: u16,
+    pub(crate) word: Option<HistoryWord>,
     /// Kana after the last word, committed without conversion.
-    tail: String,
+    pub(crate) tail: String,
 }
 
 /// What the history held before a choice was recorded.

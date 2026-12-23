@@ -32,6 +32,7 @@ $xcrun --sdk macosx swiftc -O \
     macos/Sources/*.swift target/release/libkizuki_ffi.a
 
 cp macos/Info.plist "$app/Contents/Info.plist"
+cp macos/InfoPlist.strings "$app/Contents/Resources/InfoPlist.strings"
 cp "$dict" "$app/Contents/Resources/kizuki.dict"
 $xcrun --sdk macosx swift macos/icon.swift "$app/Contents/Resources"
 

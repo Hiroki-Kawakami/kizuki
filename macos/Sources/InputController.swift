@@ -118,6 +118,21 @@ final class InputController: IMKInputController {
         super.deactivateServer(sender)
     }
 
+    override func menu() -> NSMenu! {
+        let menu = NSMenu()
+        guard let dictionary = ConversionDictionary.shared else { return menu }
+        let item = NSMenuItem(
+            title: "変換ログを記録", action: #selector(toggleLogging(_:)), keyEquivalent: "")
+        item.target = self
+        item.state = dictionary.isLogging ? .on : .off
+        menu.addItem(item)
+        return menu
+    }
+
+    @objc private func toggleLogging(_ sender: Any?) {
+        ConversionDictionary.shared?.isLogging.toggle()
+    }
+
     override func hidePalettes() {
         MainActor.assumeIsolated { CandidateWindow.shared.hide() }
         super.hidePalettes()

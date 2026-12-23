@@ -1,0 +1,8 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Hiroki Kawakami
+ *
+ * The input menu takes the name from here only, not from Info.plist.
+ */
+
+"CFBundleName" = "Kizuki";

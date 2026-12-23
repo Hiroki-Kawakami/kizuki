@@ -7,6 +7,7 @@ mod binary;
 mod conjugation;
 mod file;
 mod history;
+mod log;
 mod mozc;
 mod segmenter;
 mod symbols;
@@ -16,6 +17,7 @@ use std::fmt;
 
 pub use conjugation::{UserWord, WordClass, infer_words};
 pub use history::{History, HistoryWord, Usage};
+pub use log::{Choice, Conversion, ConversionLog, Record};
 pub use mozc::MozcSources;
 pub use symbols::Symbol;
 pub use user::{UserDictionary, UserEntry, UserIndex};

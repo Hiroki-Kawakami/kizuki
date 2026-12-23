@@ -1313,6 +1313,158 @@ fn correction_takes_back_the_use_of_the_wrong_word() {
     assert_eq!((weight("用意"), weight("容易")), (0.0, 1.0));
 }
 
+/// Runs `input` with a log and returns the lines without the time.
+fn logged(name: &str, input: impl FnOnce(&mut Session)) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("kizuki-log-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let log = Arc::new(ConversionLog::at(&dir));
+    log.set_enabled(true);
+    let mut s = Session::new();
+    s.engine.set_log(log.clone());
+    input(&mut s);
+    log.flush();
+    let mut lines = Vec::new();
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        lines.extend(
+            text.lines()
+                .map(|l| l.split_once(',').unwrap().1.to_owned()),
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    lines
+}
+
+fn assert_has(line: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(line.contains(part), "{part} is not in {line}");
+    }
+}
+
+#[test]
+fn conversions_are_logged_with_what_precedes_them() {
+    let log = logged("conversion", |s| {
+        s.typ("Kyouhaiitenki ]\n\nAtTe\nno\nYoui  \n");
+    });
+    assert_eq!(log.len(), 7, "{log:#?}");
+    assert_has(
+        &log[0],
+        &[
+            r#""type":"conversion","reading":"きょうはいいてんき","previous_pos":0"#,
+            r#""chosen":{"text":"今日は","length":4,"#,
+            r#""selected":0"#,
+        ],
+    );
+    assert_has(
+        &log[1],
+        &[
+            r#""reading":"いいてんき」","rest":true,"previous_reading":"きょう","previous":"今日","#,
+            r#""chosen":{"text":"いい","#,
+        ],
+    );
+    assert_has(&log[2], &[r#""reading":"てんき」","rest":true"#]);
+    assert_eq!(log[3], r#""type":"kana","text":"」"}"#);
+    assert_has(&log[4], &[r#""reading":"あって","okurigana":[1]"#]);
+    assert_eq!(log[5], r#""type":"kana","text":"の"}"#);
+    assert_has(
+        &log[6],
+        &[
+            r#""previous_tail":"の""#,
+            r#""chosen":{"text":"容易""#,
+            r#""selected":1,"candidates":[{"text":"用意""#,
+        ],
+    );
+}
+
+#[test]
+fn corrections_are_logged_with_what_they_replace() {
+    let log = logged("correction", |s| {
+        s.typ("Kyou \nha\n")
+            .press_twice(Key::Kana, "")
+            .typ(" \n")
+            .press_twice(Key::Kana, "")
+            .key(Key::Escape);
+    });
+    assert_eq!(log.len(), 3, "{log:#?}");
+    assert_eq!(log[1], r#""type":"kana","text":"は"}"#);
+    assert_has(
+        &log[2],
+        &[
+            r#""reading":"きょうは""#,
+            r#""chosen":{"text":"京は""#,
+            r#""replaces":"今日は","corrects":"今日""#,
+        ],
+    );
+
+    let log = logged("selection", |s| {
+        s.typ("Youi \n").press_twice(Key::Kana, "用意").typ("\n");
+    });
+    assert_has(&log[1], &[r#""replaces":"用意"}"#]);
+}
+
+#[test]
+fn unconverted_readings_are_logged() {
+    let ctrl = |c| KeyEvent {
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        ..Key::Char(c).into()
+    };
+    let log = logged("unconverted", |s| {
+        s.typ("Nu\nNuq/ab\n/ab").key(ctrl('e')).typ("Nu ");
+        s.key(ctrl('q'));
+        s.typ("hello").press_twice(Key::Eisu, "").key(Key::Kana);
+        s.typ("Nu").engine.commit();
+        s.typ("ka").engine.commit();
+    });
+    let unconverted =
+        |reading, text| format!(r#""type":"unconverted","reading":"{reading}","text":"{text}"}}"#);
+    assert_eq!(
+        log,
+        [
+            unconverted("ぬ", "ぬ"),
+            unconverted("ぬ", "ヌ"),
+            unconverted("ab", "ab"),
+            unconverted("ab", "ａｂ"),
+            unconverted("ぬ", "ﾇ"),
+            unconverted("へっぉ", "hello"),
+            unconverted("ぬ", "ぬ"),
+            r#""type":"kana","text":"か"}"#.to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn registrations_are_logged_without_how_the_word_was_typed() {
+    let log = logged("registration", |s| {
+        s.typ("Nu").start_registration().typ("Tenki \n\n");
+        assert_eq!(s.take(), "天気");
+        s.typ("Nu").start_registration().typ("Tenki \n");
+        s.engine.commit();
+    });
+    assert_eq!(
+        log,
+        [
+            r#""type":"registration","reading":"ぬ","word":"天気","class":"名詞","text":"天気"}"#,
+            r#""type":"unconverted","reading":"ぬ","text":"ぬ"}"#,
+        ]
+    );
+}
+
+#[test]
+fn direct_input_and_disabled_logs_are_not_written() {
+    let dir = std::env::temp_dir().join(format!("kizuki-log-{}-off", std::process::id()));
+    let log = Arc::new(ConversionLog::at(&dir));
+    let mut s = Session::new();
+    s.engine.set_log(log.clone());
+    s.typ("Tenki \n");
+    log.set_enabled(true);
+    s.key(Key::Eisu).typ("secret\n");
+    log.flush();
+    assert!(!dir.exists());
+}
+
 #[test]
 fn keys_without_composition_pass_through() {
     let mut s = Session::new();

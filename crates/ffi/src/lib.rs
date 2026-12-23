@@ -13,8 +13,8 @@ use std::ptr;
 use std::sync::Arc;
 
 use kizuki_core::{
-    Config, Dictionary, Engine, History, Key, KeyEvent, Mode, Modifiers, Output, SegmentKind,
-    UserDictionary,
+    Config, ConversionLog, Dictionary, Engine, History, Key, KeyEvent, Mode, Modifiers, Output,
+    SegmentKind, UserDictionary,
 };
 
 pub const KIZUKI_KEY_OTHER: u32 = 0;
@@ -46,6 +46,7 @@ pub const KIZUKI_SEGMENT_LABEL: u32 = 3;
 pub struct KizukiDictionary {
     user: Arc<UserDictionary>,
     history: Arc<History>,
+    log: Option<Arc<ConversionLog>>,
 }
 
 /// `raw` points into the other fields, which stay untouched until the next `publish`.
@@ -223,6 +224,7 @@ pub unsafe extern "C" fn kizuki_dictionary_load(
             Box::into_raw(Box::new(KizukiDictionary {
                 user: Arc::new(user),
                 history: Arc::new(History::in_memory()),
+                log: None,
             }))
         }
         Err(message) => {
@@ -273,12 +275,38 @@ pub unsafe extern "C" fn kizuki_dictionary_set_history_path(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn kizuki_dictionary_set_log_path(
+    dictionary: *mut KizukiDictionary,
+    path: *const c_char,
+) -> bool {
+    let dictionary = unsafe { &mut *dictionary };
+    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return false;
+    };
+    dictionary.log = Some(Arc::new(ConversionLog::at(Path::new(path))));
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kizuki_dictionary_set_logging(
+    dictionary: *mut KizukiDictionary,
+    enabled: bool,
+) {
+    if let Some(log) = &unsafe { &*dictionary }.log {
+        log.set_enabled(enabled);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kizuki_engine_new(
     dictionary: *const KizukiDictionary,
 ) -> *mut KizukiEngine {
     let dictionary = unsafe { &*dictionary };
     let (user, history) = (dictionary.user.clone(), dictionary.history.clone());
     let mut engine = Engine::with_user_data(user, history, Config::default());
+    if let Some(log) = &dictionary.log {
+        engine.set_log(log.clone());
+    }
     let output = engine.commit();
     let mut engine = Box::new(KizukiEngine {
         engine,

@@ -29,6 +29,18 @@ final class ConversionDictionary {
         if !kizuki_dictionary_set_history_path(handle, Self.historyPath) {
             NSLog("kizuki: cannot use %@", Self.historyPath)
         }
+        if !kizuki_dictionary_set_log_path(handle, Self.logPath) {
+            NSLog("kizuki: cannot use %@", Self.logPath)
+        }
+        kizuki_dictionary_set_logging(handle, isLogging)
+    }
+
+    var isLogging: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.loggingKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.loggingKey)
+            kizuki_dictionary_set_logging(handle, newValue)
+        }
     }
 
     deinit {
@@ -39,6 +51,9 @@ final class ConversionDictionary {
         .appending(path: "Kizuki/user-dictionary.tsv").path(percentEncoded: false)
     private static let historyPath = URL.applicationSupportDirectory
         .appending(path: "Kizuki/history.tsv").path(percentEncoded: false)
+    private static let logPath = URL.applicationSupportDirectory
+        .appending(path: "Kizuki/log").path(percentEncoded: false)
+    private static let loggingKey = "LogConversions"
 }
 
 enum InputMode {

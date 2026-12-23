@@ -106,7 +106,7 @@ typedef struct {
     size_t candidate_selected;
     size_t candidate_position;
     size_t candidate_total;
-    /* A problem with the user dictionary or the history, for logging. Empty when there is none. */
+    /* A problem with the user dictionary, the history or the log. Empty when there is none. */
     KizukiStr error;
 } KizukiOutput;
 
@@ -121,6 +121,15 @@ bool kizuki_dictionary_set_user_path(KizukiDictionary *dictionary, const char *p
 
 /* The same for how often words were used, which is saved in the background a few seconds after use. */
 bool kizuki_dictionary_set_history_path(KizukiDictionary *dictionary, const char *path);
+
+/*
+ * Prepares to log what is typed and how it is converted, in the directory at `path`, for engines
+ * created afterwards. Nothing is logged until kizuki_dictionary_set_logging turns it on.
+ */
+bool kizuki_dictionary_set_log_path(KizukiDictionary *dictionary, const char *path);
+
+/* Applies to existing engines too. Has no effect before kizuki_dictionary_set_log_path. */
+void kizuki_dictionary_set_logging(KizukiDictionary *dictionary, bool enabled);
 
 /* Engines created from the dictionary stay valid. */
 void kizuki_dictionary_free(KizukiDictionary *dictionary);

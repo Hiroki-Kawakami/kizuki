@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use kizuki_dict::{Dictionary, History, Symbol, UserDictionary, UserWord, WordClass, infer_words};
+use kizuki_dict::{
+    Choice, Conversion, ConversionLog, Dictionary, History, Record, Symbol, UserDictionary,
+    UserWord, WordClass, infer_words,
+};
 
 use crate::convert::{Candidate, Converter};
 use crate::kana;
@@ -13,6 +16,8 @@ use crate::palette::Palette;
 use crate::ranking::Context;
 use crate::romaji::Romaji;
 use crate::undo::{Origin, Recent, TypedKeys};
+
+const LOGGED_CANDIDATES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -161,7 +166,7 @@ pub struct Output {
     pub preedit: Vec<PreeditSegment>,
     pub candidates: Option<CandidateList>,
     pub mode: Mode,
-    /// A problem with the user dictionary or the history, for logging. Input goes on regardless.
+    /// A problem with the user dictionary, the history or the log. Input goes on regardless.
     pub error: Option<String>,
 }
 
@@ -259,6 +264,7 @@ pub struct Engine {
     origin: Option<Origin>,
     last_mode_press: Option<(Key, u64)>,
     awaits_text: bool,
+    log: Option<Arc<ConversionLog>>,
     error: Option<String>,
 }
 
@@ -288,8 +294,13 @@ impl Engine {
             origin: None,
             last_mode_press: None,
             awaits_text: false,
+            log: None,
             error: None,
         }
+    }
+
+    pub fn set_log(&mut self, log: Arc<ConversionLog>) {
+        self.log = Some(log);
     }
 
     pub fn mode(&self) -> Mode {
@@ -402,6 +413,13 @@ impl Engine {
         };
         let commit = match typed {
             Some(keys) => {
+                let (mut reading, hints) = match &self.state {
+                    State::Composing(c) => (c.reading.iter().collect(), c.hints.clone()),
+                    State::Converting(c) => (c.reading.iter().collect(), c.hints.clone()),
+                    _ => (self.plain.clone(), Vec::new()),
+                };
+                reading.push_str(self.romaji.pending());
+                self.log_unconverted(&reading, &hints, &keys);
                 self.state = State::Idle;
                 self.plain.clear();
                 self.romaji.clear();
@@ -574,6 +592,7 @@ impl Engine {
             commit = self.take_visible();
             if let Some(r) = self.registration.take() {
                 commit = r.origin.reading.iter().collect();
+                self.log_unconverted(&commit, &r.origin.hints, &commit);
                 self.recent = None;
             }
         }
@@ -698,6 +717,10 @@ impl Engine {
     fn register(&mut self, word: UserWord, commit: &mut String) {
         if let Some(r) = self.registration.take() {
             commit.push_str(&r.surface);
+            self.log(|| Record::Registration {
+                word: word.clone(),
+                text: r.surface.clone(),
+            });
         }
         if let Some(recent) = self.origin.take().and_then(|o| o.recent) {
             self.converter.unlearn(&recent.learned);
@@ -779,9 +802,9 @@ impl Engine {
 
     /// Commits the reading in the width that Ctrl and `ch` stand for. Returns false if they stand for none.
     fn commit_other_width(&mut self, ch: char, commit: &mut String) -> bool {
-        let (reading, ascii) = match &self.state {
-            State::Composing(c) => (&c.reading, c.ascii),
-            State::Converting(c) => (&c.reading, c.ascii),
+        let (reading, hints, ascii) = match &self.state {
+            State::Composing(c) => (&c.reading, c.hints.clone(), c.ascii),
+            State::Converting(c) => (&c.reading, c.hints.clone(), c.ascii),
             _ => return false,
         };
         let mut text: String = reading.iter().collect();
@@ -791,7 +814,9 @@ impl Engine {
             _ => return false,
         };
         text.push_str(&self.romaji.flush());
-        commit.push_str(&to_other_width(&text));
+        let converted = to_other_width(&text);
+        self.log_unconverted(&text, &hints, &converted);
+        commit.push_str(&converted);
         self.state = State::Idle;
         if self.registration.is_none() {
             self.forget_context();
@@ -840,11 +865,71 @@ impl Engine {
         }
     }
 
+    /// What is typed to register a word is not logged.
+    fn log(&self, record: impl FnOnce() -> Record) {
+        if let Some(log) = &self.log
+            && self.registration.is_none()
+            && log.is_enabled()
+        {
+            log.add(&record());
+        }
+    }
+
+    fn log_kana(&self, text: &str) {
+        if !text.is_empty() {
+            self.log(|| Record::Kana { text: text.into() });
+        }
+    }
+
+    fn log_unconverted(&self, reading: &str, hints: &[usize], text: &str) {
+        if !reading.is_empty() {
+            self.log(|| Record::Unconverted {
+                reading: reading.into(),
+                hints: hints.to_vec(),
+                text: text.into(),
+            });
+        }
+    }
+
+    fn log_conversion(&self, c: &Converting) {
+        let choice = |c: &Candidate| Choice {
+            text: c.surface.clone(),
+            len: c.len,
+            score: c.score,
+            is_registered: c.registered,
+        };
+        let origin = self.origin.as_ref().filter(|o| !o.text.is_empty());
+        self.log(|| {
+            Record::Conversion(Conversion {
+                reading: c.reading.iter().collect(),
+                hints: c.hints.clone(),
+                is_ascii: c.ascii,
+                is_rest: c.is_rest,
+                previous: self.context.word.clone(),
+                previous_pos: self.context.rid,
+                previous_tail: self.context.tail.clone(),
+                candidates: c
+                    .candidates
+                    .iter()
+                    .take(LOGGED_CANDIDATES)
+                    .map(choice)
+                    .collect(),
+                selected: c.selected,
+                chosen: choice(&c.candidates[c.selected]),
+                replaces: origin.map(|o| o.text.clone()),
+                corrects: origin
+                    .and_then(|o| o.recent.as_ref())
+                    .map(|r| r.surface.clone()),
+            })
+        });
+    }
+
     /// `start` is where the candidate begins in the text being committed.
     fn learn(&mut self, c: &Converting, start: usize) {
         if self.registration.is_some() {
             return;
         }
+        self.log_conversion(c);
         let chosen = &c.candidates[c.selected];
         let converter = &self.converter;
         let mut text = chosen.surface.clone();
@@ -882,8 +967,11 @@ impl Engine {
         });
     }
 
-    fn commit_katakana(&mut self, reading: &[char], commit: &mut String) {
-        commit.push_str(&kana::to_katakana(&reading.iter().collect::<String>()));
+    fn commit_katakana(&mut self, reading: &[char], hints: &[usize], commit: &mut String) {
+        let reading: String = reading.iter().collect();
+        let katakana = kana::to_katakana(&reading);
+        self.log_unconverted(&reading, hints, &katakana);
+        commit.push_str(&katakana);
         if self.registration.is_none() {
             self.forget_context();
         }
@@ -930,6 +1018,7 @@ impl Engine {
     fn commit_plain(&mut self, commit: &mut String) {
         let plain = std::mem::take(&mut self.plain);
         self.follow_with_kana(&plain);
+        self.log_kana(&plain);
         commit.push_str(&plain);
     }
 
@@ -1003,7 +1092,9 @@ impl Engine {
                 return true;
             }
             Key::Enter => {
-                commit.extend(c.reading.iter());
+                let text: String = c.reading.iter().collect();
+                self.log_unconverted(&text, &[], &text);
+                commit.push_str(&text);
                 if self.registration.is_none() {
                     self.forget_context();
                 }
@@ -1024,7 +1115,7 @@ impl Engine {
         match key {
             Key::Char('q' | 'Q') => {
                 c.reading.extend(self.romaji.flush().chars());
-                self.commit_katakana(&c.reading, commit);
+                self.commit_katakana(&c.reading, &c.hints, commit);
                 return true;
             }
             Key::Char(ch) if ch.is_ascii_uppercase() => {
@@ -1053,6 +1144,7 @@ impl Engine {
                 c.reading.extend(self.romaji.flush().chars());
                 let kana: String = c.reading.iter().collect();
                 self.follow_with_kana(&kana);
+                self.log_unconverted(&kana, &c.hints, &kana);
                 commit.push_str(&kana);
                 return true;
             }
@@ -1215,7 +1307,7 @@ impl Engine {
                 }
             }
             Key::Char('q' | 'Q') if !c.ascii => {
-                self.commit_katakana(&c.reading, commit);
+                self.commit_katakana(&c.reading, &c.hints, commit);
                 return true;
             }
             Key::Char(ch) => {
@@ -1256,6 +1348,9 @@ impl Engine {
             self.error = Some(e.to_string());
         }
         if let Err(e) = self.converter.history().refresh() {
+            self.error = Some(e.to_string());
+        }
+        if let Some(e) = self.log.as_ref().and_then(|l| l.take_error()) {
             self.error = Some(e.to_string());
         }
     }
@@ -1305,6 +1400,7 @@ impl Engine {
         if c.rest_is_kana() {
             let rest: String = c.reading[cand.len..].iter().collect();
             self.follow_with_kana(&rest);
+            self.log_kana(&rest);
             commit.push_str(&rest);
         } else if cand.len < c.reading.len() {
             let len = cand.len;
@@ -1353,17 +1449,21 @@ impl Engine {
             State::Idle => {
                 text = std::mem::take(&mut self.plain);
                 text.push_str(&self.romaji.flush());
+                self.log_kana(&text);
             }
             State::Composing(c) => {
                 text.extend(c.reading.iter());
                 text.push_str(&self.romaji.flush());
+                self.log_unconverted(&text, &c.hints, &text);
             }
             State::Converting(c) => {
                 self.learn(&c, 0);
                 let cand = &c.candidates[c.selected];
+                let mut rest: String = c.reading[cand.len..].iter().collect();
+                rest.push_str(&self.romaji.flush());
+                self.log_kana(&rest);
                 text.push_str(&cand.surface);
-                text.extend(c.reading[cand.len..].iter());
-                text.push_str(&self.romaji.flush());
+                text.push_str(&rest);
             }
             State::Searching(_) => {}
         }
