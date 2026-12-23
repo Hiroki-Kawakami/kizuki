@@ -451,6 +451,55 @@ fn left_and_right_turn_pages() {
     assert_eq!(s.list().unwrap().0, ["自然言語", "自然"]);
 }
 
+impl Session {
+    fn all_candidates(&mut self) -> Vec<String> {
+        let mut all = vec![self.preedit()];
+        loop {
+            self.key(Key::Space);
+            if all.last() == Some(&self.preedit()) {
+                return all;
+            }
+            all.push(self.preedit());
+        }
+    }
+}
+
+#[test]
+fn a_single_phrase_is_not_left_in_kana() {
+    let mut s = Session::new();
+    s.typ("Ii ");
+    assert_eq!(s.all_candidates(), ["▼良い"]);
+    s.key(Key::Escape).key(Key::Escape).typ(" ");
+    assert_eq!(s.preedit(), "▼良い");
+    s.key(Key::Escape).typ("\n");
+    assert_eq!(s.take(), "いい");
+    s.typ("ii").press_twice(Key::Kana, "");
+    assert_eq!(s.preedit(), "▼良い");
+    s.key(Key::Escape).key(Key::Escape);
+
+    s.typ("Kyouhaii ");
+    s.typ("\n");
+    let rest = s.all_candidates();
+    assert!(rest.contains(&"▼いい".into()), "{rest:?}");
+    s.key(Key::Escape).key(Key::Escape).typ(" ");
+    assert!(s.all_candidates().contains(&"▼いい".into()));
+
+    let mut s = Session::new();
+    s.typ("Nu ");
+    assert_eq!(s.all_candidates(), ["▼ぬ"]);
+}
+
+#[test]
+fn a_registered_kana_word_is_kept() {
+    let user = Arc::new(UserDictionary::in_memory(dict()));
+    let mut s = Session::with_user_dictionary(user);
+    s.typ("Tenki").start_registration();
+    s.typ("tenki\n");
+    assert_eq!(s.take(), "てんき");
+    s.typ("Tenki ");
+    assert_eq!(s.preedit(), "▼てんき");
+}
+
 #[test]
 fn space_converts_then_opens_list_and_advances() {
     let mut s = Session::new();

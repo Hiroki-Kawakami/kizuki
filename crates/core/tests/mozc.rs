@@ -46,6 +46,7 @@ fn mozc_dictionary() {
     symbols(&conv);
     single_words_come_before_compounds(&conv);
     readings_of_written_text(&conv);
+    kana_is_offered_only_among_several_phrases(&conv);
 }
 
 fn readings_of_written_text(conv: &Converter) {
@@ -59,6 +60,33 @@ fn readings_of_written_text(conv: &Converter) {
         assert_eq!(found.as_deref(), Some(reading), "{text}");
     }
     assert_eq!(conv.reading_of("a\nb"), None);
+}
+
+fn kana_is_offered_only_among_several_phrases(conv: &Converter) {
+    let candidates = |reading: &str| {
+        let dict = conv.user_dictionary().dictionary().clone();
+        let mut engine = Engine::new(dict, Config::default());
+        engine.handle(Key::Char('Q').into());
+        for c in reading.chars() {
+            engine.handle(Key::Char(c).into());
+        }
+        let mut shown = Vec::new();
+        for _ in 0..70 {
+            let out = engine.handle(Key::Space.into());
+            shown.push(out.preedit[0].text.replace('▼', ""));
+        }
+        shown
+    };
+    for (keys, kana) in [
+        ("goji", "ごじ"),
+        ("nihonha", "にほんは"),
+        ("arigatou", "ありがとう"),
+    ] {
+        let shown = candidates(keys);
+        assert!(!shown.iter().any(|s| s == kana), "{shown:?}");
+    }
+    let shown = candidates("nihonhaookii");
+    assert!(shown.iter().any(|s| s == "にほんは"), "{shown:?}");
 }
 
 fn single_words_come_before_compounds(conv: &Converter) {
