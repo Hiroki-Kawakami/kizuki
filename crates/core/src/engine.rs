@@ -201,11 +201,11 @@ enum State {
 
 impl Converting {
     /// Whether what follows the selected candidate is to be left as it is: okurigana typed as such, or
-    /// punctuation.
+    /// symbols.
     fn rest_is_kana(&self) -> bool {
         let len = self.candidates[self.selected].len;
         (self.by_okurigana && len >= self.last_hint())
-            || self.reading[len..].iter().all(|&c| ends_words(c))
+            || self.reading[len..].iter().all(|&c| is_symbol(c))
     }
 
     /// Whether the selected candidate extends into the last okurigana.
@@ -218,13 +218,9 @@ impl Converting {
     }
 }
 
-fn is_punctuation(c: char) -> bool {
-    "、。,.!?！？".contains(c)
-}
-
-/// Punctuation or a space, which stays as it is after the last word.
-fn ends_words(c: char) -> bool {
-    is_punctuation(c) || c == ' '
+/// Whether `c` is not part of a word: punctuation, brackets, spaces and so on, but not ー.
+fn is_symbol(c: char) -> bool {
+    !c.is_alphanumeric()
 }
 
 /// Input of a word to register. While it is open, `Engine::state` belongs to that input and what it
@@ -539,9 +535,9 @@ impl Engine {
         Some(text)
     }
 
-    /// Converts all but the punctuation at the end.
+    /// Converts all but the symbols at the end.
     fn convert_words(&mut self, mut reading: Vec<char>, hints: Vec<usize>) -> Converting {
-        let len = reading.iter().rposition(|&c| !ends_words(c));
+        let len = reading.iter().rposition(|&c| !is_symbol(c));
         let rest = reading.split_off(len.map_or(reading.len(), |i| i + 1));
         let mut converting = self.convert(reading, hints, false);
         converting.reading.extend(rest);
@@ -899,7 +895,7 @@ impl Engine {
             let mut text = String::new();
             self.idle(key, &mut text);
             self.plain.push_str(&text);
-            if !matches!(self.state, State::Idle) || text.ends_with(['、', '。', '！', '？']) {
+            if !matches!(self.state, State::Idle) || text.ends_with(is_symbol) {
                 self.commit_plain(commit);
             }
             return true;
@@ -1136,6 +1132,10 @@ impl Engine {
                 let kana = self.romaji.push(ch);
                 if !kana.is_empty() {
                     c.reading.extend(kana.chars());
+                    if kana.ends_with(is_symbol) {
+                        c.growing = false;
+                        return self.converting(c, Key::Enter, commit);
+                    }
                     c = self.convert_growing(c.reading, c.hints, c.is_rest);
                 }
             }
@@ -1220,9 +1220,10 @@ impl Engine {
             }
             Key::Char(ch) => {
                 self.commit_selected(c, commit);
-                if is_punctuation(ch) && matches!(self.state, State::Composing(_)) {
-                    let punctuation = self.romaji.push(ch);
-                    self.convert_rest(&punctuation);
+                let is_symbol_key = is_symbol(ch) && ch != '-';
+                if is_symbol_key && matches!(self.state, State::Composing(_)) {
+                    let symbol = self.romaji.push(ch);
+                    self.convert_rest(&symbol);
                     return true;
                 }
                 // Letters leave the rest unconverted: the next one would commit a candidate barely seen.
@@ -1323,8 +1324,8 @@ impl Engine {
         }
     }
 
-    /// Converts what `commit_selected` left, if anything, with `punctuation` after it.
-    fn convert_rest(&mut self, punctuation: &str) {
+    /// Converts what `commit_selected` left, if anything, with `symbol` after it.
+    fn convert_rest(&mut self, symbol: &str) {
         let mut c = match std::mem::replace(&mut self.state, State::Idle) {
             State::Composing(c) => c,
             state => {
@@ -1332,8 +1333,8 @@ impl Engine {
                 return;
             }
         };
-        c.reading.extend(punctuation.chars());
-        let len = c.reading.iter().rposition(|&ch| !is_punctuation(ch));
+        c.reading.extend(symbol.chars());
+        let len = c.reading.iter().rposition(|&ch| !is_symbol(ch));
         let tail = c.reading.split_off(len.map_or(0, |i| i + 1));
         let has_okurigana = c.hints.iter().max().is_some_and(|&p| c.reading.len() > p);
         let mut converting = if has_okurigana {

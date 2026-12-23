@@ -29,12 +29,13 @@ impl Recent {
     }
 
     /// The reading including the kana typed after the conversion and `plain`, which is not committed yet.
-    /// None if something other than kana follows the conversion.
+    /// None if something other than kana and symbols follows the conversion.
     pub fn whole_reading(&self, plain: &str) -> Option<Vec<char>> {
         let tail = self.text.strip_prefix(&self.surface)?.to_owned() + plain;
-        let is_kana = |c: char| matches!(c, 'ぁ'..='ゖ' | 'ー' | '、' | '。' | '！' | '？');
+        let is_kana = |c: char| matches!(c, 'ぁ'..='ゖ' | 'ー');
+        let is_symbol = |c: char| !c.is_alphanumeric() && c != ' ';
         if self.ascii && !tail.is_empty()
-            || !tail.chars().all(is_kana)
+            || !tail.chars().all(|c| is_kana(c) || is_symbol(c))
             || tail.chars().count() > MAX_TAIL
         {
             return None;

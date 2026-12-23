@@ -963,13 +963,36 @@ fn ctrl(c: char) -> KeyEvent {
 fn symbols_are_typed_with_z() {
     let mut s = Session::new();
     s.typ("zhz/z.");
-    assert_eq!(s.preedit(), "←・…");
-    s.key(Key::Escape);
+    assert_eq!((s.preedit(), s.take()), ("".into(), "←・…".into()));
     s.typ("Kyouz/");
     assert_eq!(s.preedit(), "▽きょう・");
     s.key(Key::Escape).typ("AtTez.");
-    assert_eq!(s.take(), "");
-    assert!(s.preedit().ends_with('…'), "{}", s.preedit());
+    assert_eq!((s.preedit(), s.take()), ("".into(), "合って…".into()));
+}
+
+#[test]
+fn symbols_are_committed_at_once() {
+    let mut s = Session::new();
+    for (keys, committed, preedit) in [
+        ("[", "「", ""),
+        ("ka]", "か」", ""),
+        ("ka(", "か(", ""),
+        ("ra-3 ", "", "らー3 "),
+        ("Tenki ]", "天気」", ""),
+        ("Tenki (", "天気(", ""),
+        ("AtTe]", "合って」", ""),
+        ("Kyouhaiitenki ]", "今日は", "▼いい▽てんき」"),
+        ("Kyouhaiitenki ]\n", "今日はいい", "▼天気」"),
+        ("Kyouhaiitenki ]\n\n", "今日はいい天気」", ""),
+        ("KyouhaatTe]", "今日は", "▼合って」"),
+        ("Tenki[", "", "▽てんき「"),
+    ] {
+        s.typ(keys);
+        assert_eq!((s.take(), s.preedit()), (committed.into(), preedit.into()));
+        s.key(Key::Escape).key(Key::Escape).key(Key::Escape);
+    }
+    s.typ("Tenki ]").press_twice(Key::Kana, "");
+    assert_eq!((s.preedit(), s.take()), ("▼天気」".into(), "".into()));
 }
 
 #[test]
