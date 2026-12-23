@@ -15,7 +15,7 @@ mod user;
 use std::fmt;
 
 pub use conjugation::{UserWord, WordClass, infer_words};
-pub use history::{History, HistoryWord};
+pub use history::{History, HistoryWord, Usage};
 pub use mozc::MozcSources;
 pub use symbols::Symbol;
 pub use user::{UserDictionary, UserEntry, UserIndex};
@@ -107,18 +107,29 @@ impl Dictionary {
         self.boundary[i / 64] & (1 << (i % 64)) != 0
     }
 
+    pub fn words(&self) -> impl Iterator<Item = (&str, Word<'_>)> {
+        self.readings.iter().flat_map(|r| {
+            let entries = &self.entries[r.entries_start as usize..r.entries_end as usize];
+            entries.iter().map(|e| (self.str(r.key), self.word(e)))
+        })
+    }
+
     pub fn lookup(&self, reading: &str) -> impl Iterator<Item = Word<'_>> {
         let range = self
             .readings
             .binary_search_by(|r| self.str(r.key).cmp(reading))
             .map(|i| self.readings[i].entries_start as usize..self.readings[i].entries_end as usize)
             .unwrap_or(0..0);
-        self.entries[range].iter().map(|e| Word {
+        self.entries[range].iter().map(|e| self.word(e))
+    }
+
+    fn word(&self, e: &Entry) -> Word<'_> {
+        Word {
             surface: self.str(e.surface),
             lid: e.lid,
             rid: e.rid,
             cost: e.cost,
-        })
+        }
     }
 
     fn str(&self, r: StrRef) -> &str {

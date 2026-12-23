@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use kizuki_dict::{Dictionary, MozcSources};
+use kizuki_dict::{Dictionary, HistoryWord, MozcSources};
 
 use crate::*;
 
@@ -204,6 +204,26 @@ impl Session {
         self
     }
 
+    /// Presses `key` twice with the cursor after everything committed, or with `selected` at its end.
+    fn press_twice(&mut self, key: Key, selected: &str) -> &mut Self {
+        for time_ms in [Some(1000), Some(1300)] {
+            self.key(KeyEvent {
+                time_ms,
+                ..key.into()
+            });
+        }
+        if !self.last.as_ref().unwrap().needs_text {
+            return self;
+        }
+        let before = self.committed.strip_suffix(selected).unwrap();
+        let out = self.engine.supply_text(selected, before);
+        let kept = self.committed.strip_suffix(&out.replaces).unwrap().len();
+        self.committed.truncate(kept);
+        self.committed.push_str(&out.commit);
+        self.last = Some(out);
+        self
+    }
+
     fn preedit(&self) -> String {
         self.last
             .as_ref()
@@ -228,14 +248,51 @@ impl Session {
 }
 
 #[test]
-fn romaji_commits_kana_directly() {
+fn kana_is_held_until_punctuation_or_enter() {
     let mut s = Session::new();
-    s.typ("kyouha,");
-    assert_eq!(s.take(), "きょうは、");
+    s.typ("kyouha");
+    assert_eq!((s.preedit(), s.take()), ("きょうは".into(), "".into()));
+    s.typ(",");
+    assert_eq!((s.preedit(), s.take()), ("".into(), "きょうは、".into()));
     s.typ("kon");
-    assert_eq!(s.preedit(), "n");
-    s.typ("nnichiha");
+    assert_eq!(s.preedit(), "こn");
+    s.typ("nnichiha\n");
     assert_eq!(s.take(), "こんにちは");
+    assert!(s.last.as_ref().unwrap().consumed);
+    s.typ("\n");
+    assert!(!s.last.as_ref().unwrap().consumed);
+}
+
+#[test]
+fn kana_is_committed_when_other_input_starts() {
+    let mut s = Session::new();
+    for (key, preedit) in [("A", "▽あ"), ("Q", "▽"), ("/", "▽")] {
+        s.typ("kan").typ(key);
+        assert_eq!((s.preedit(), s.take()), (preedit.into(), "かん".into()));
+        s.key(Key::Escape);
+    }
+    s.typ("ka;");
+    assert_eq!(s.take(), "か");
+    s.key(Key::Escape).typ("ka");
+    let out = s.engine.handle(ctrl('c'));
+    assert_eq!((out.consumed, out.commit.as_str()), (false, "か"));
+}
+
+#[test]
+fn keys_that_edit_held_kana() {
+    let mut s = Session::new();
+    s.typ("kakik");
+    for key in [Key::Left, Key::Right, Key::Up, Key::Down, Key::Tab] {
+        assert!(s.key(key).last.as_ref().unwrap().consumed);
+        assert_eq!((s.preedit(), s.take()), ("かきk".into(), "".into()));
+    }
+    s.key(Key::Backspace).key(Key::Backspace);
+    assert_eq!(s.preedit(), "か");
+    s.typ(" n ");
+    assert_eq!((s.preedit(), s.take()), ("か ん ".into(), "".into()));
+    s.key(Key::Escape);
+    assert_eq!((s.preedit(), s.take()), ("".into(), "".into()));
+    assert!(!s.typ(" ").last.as_ref().unwrap().consumed);
 }
 
 #[test]
@@ -263,7 +320,7 @@ fn okurigana_starts_conversion() {
     s.typ(" ");
     assert_eq!(s.preedit(), "▼会って");
     assert_eq!(s.list().unwrap().1, 1);
-    s.typ("ka");
+    s.typ("ka\n");
     assert_eq!(s.take(), "会ってか");
 }
 
@@ -323,7 +380,7 @@ fn hinted_word_is_converted_once_the_words_before_it_are_committed() {
     s.typ("KyouhaatTe.");
     assert_eq!(s.take(), "今日は");
     assert_eq!(s.preedit(), "▼合って。");
-    s.typ(" ka");
+    s.typ(" ka\n");
     assert_eq!(s.take(), "会って。か");
 }
 
@@ -422,7 +479,7 @@ fn select_key_picks_from_the_list() {
 #[test]
 fn digit_before_list_commits_and_types() {
     let mut s = Session::new();
-    s.typ("Atte 1");
+    s.typ("Atte 1\n");
     assert_eq!(s.take(), "合って1");
 }
 
@@ -430,7 +487,7 @@ fn digit_before_list_commits_and_types() {
 fn typing_after_conversion_commits_first() {
     let mut s = Session::new();
     s.typ("Atte ka");
-    assert_eq!(s.take(), "合ってか");
+    assert_eq!((s.preedit(), s.take()), ("か".into(), "合って".into()));
 }
 
 #[test]
@@ -515,25 +572,39 @@ fn mode_keys() {
     let mut s = Session::new();
     s.typ("Atte");
     s.key(Key::Eisu);
-    assert_eq!(s.take(), "あって");
+    assert_eq!((s.preedit(), s.take()), ("▽あって".into(), "".into()));
     assert_eq!(s.last.as_ref().unwrap().mode, Mode::Direct);
     s.typ("a");
+    assert_eq!((s.preedit(), s.take()), ("".into(), "あって".into()));
     assert!(!s.last.as_ref().unwrap().consumed);
     s.key(Key::Kana).key(Key::Kana).typ("a");
-    assert_eq!(s.take(), "あ");
+    assert_eq!(s.preedit(), "あ");
 }
 
 #[test]
-fn set_mode_commits_only_when_leaving_kana() {
+fn input_goes_on_when_kana_mode_is_chosen_again() {
+    let mut s = Session::new();
+    s.typ("ka").key(Key::Eisu).key(Key::Kana).typ("ki");
+    assert_eq!((s.preedit(), s.take()), ("かき".into(), "".into()));
+    s.key(Key::Eisu).typ("\n");
+    assert_eq!((s.preedit(), s.take()), ("".into(), "かき".into()));
+    assert!(s.last.as_ref().unwrap().consumed);
+    s.typ("\n");
+    assert!(!s.last.as_ref().unwrap().consumed);
+}
+
+#[test]
+fn set_mode_leaves_what_is_being_composed() {
     let mut s = Session::new();
     s.typ("Atte");
     let out = s.engine.set_mode(Mode::Kana);
     assert_eq!(out.commit, "");
     assert_eq!(out.preedit[0].text, "▽あって");
     let out = s.engine.set_mode(Mode::Direct);
-    assert_eq!(out.commit, "あって");
+    assert_eq!(out.commit, "");
     assert_eq!(out.mode, Mode::Direct);
-    assert!(out.preedit.is_empty());
+    assert_eq!(out.preedit[0].text, "▽あって");
+    assert_eq!(s.engine.commit().commit, "あって");
 }
 
 #[test]
@@ -698,7 +769,7 @@ fn focus_loss_abandons_registration() {
     assert_eq!(out.commit, "きづけ");
     assert!(out.preedit.is_empty());
     s.typ("a");
-    assert_eq!(s.take(), "あ");
+    assert_eq!(s.preedit(), "あ");
 }
 
 #[test]
@@ -708,11 +779,11 @@ fn registration_does_not_nest_and_ignores_shortcuts() {
     s.typ("Nu ").key(Key::Tab);
     assert_eq!(s.preedit(), "[登録:ぬ]▼ぬ");
     s.key(KeyEvent {
-        key: Key::Enter,
         modifiers: Modifiers {
             meta: true,
             ..Default::default()
         },
+        ..Key::Enter.into()
     });
     assert_eq!(s.preedit(), "[登録:ぬ]ぬ");
     assert!(s.last.as_ref().unwrap().consumed);
@@ -831,11 +902,11 @@ fn input_of_a_registration_is_not_learned() {
 
 fn ctrl(c: char) -> KeyEvent {
     KeyEvent {
-        key: Key::Char(c),
         modifiers: Modifiers {
             ctrl: true,
             ..Default::default()
         },
+        ..Key::Char(c).into()
     }
 }
 
@@ -843,7 +914,8 @@ fn ctrl(c: char) -> KeyEvent {
 fn symbols_are_typed_with_z() {
     let mut s = Session::new();
     s.typ("zhz/z.");
-    assert_eq!(s.take(), "←・…");
+    assert_eq!(s.preedit(), "←・…");
+    s.key(Key::Escape);
     s.typ("Kyouz/");
     assert_eq!(s.preedit(), "▽きょう・");
     s.key(Key::Escape).typ("AtTez.");
@@ -854,7 +926,7 @@ fn symbols_are_typed_with_z() {
 #[test]
 fn exclamation_and_question_marks_are_wide_in_kana_mode() {
     let mut s = Session::new();
-    s.typ("a!?1(");
+    s.typ("a!?1(\n");
     assert_eq!(s.take(), "あ！？1(");
     s.typ("AtTe?");
     s.typ("Kyou!\n");
@@ -876,8 +948,8 @@ fn slash_starts_ascii_input() {
     assert_eq!((s.take(), s.preedit()), ("/".into(), "".into()));
     s.typ("/q ");
     assert_eq!(s.preedit(), "▼ｑ");
-    s.typ(" \na");
-    assert_eq!(s.take(), "qあ");
+    s.typ(" \n");
+    assert_eq!(s.take(), "q");
     s.typ("/a").key(Key::Backspace);
     assert_eq!(s.preedit(), "▽");
     s.key(Key::Backspace);
@@ -983,15 +1055,190 @@ fn palette_can_be_used_while_registering() {
 fn modified_keys_commit_and_pass_through() {
     let mut s = Session::new();
     s.typ("Atte");
-    let out = s.engine.handle(KeyEvent {
-        key: Key::Char('c'),
-        modifiers: Modifiers {
-            ctrl: true,
-            ..Default::default()
-        },
-    });
+    let out = s.engine.handle(ctrl('c'));
     assert!(!out.consumed);
     assert_eq!(out.commit, "あって");
+}
+
+#[test]
+fn kana_twice_converts_the_last_word_again() {
+    let mut s = Session::new();
+    s.typ("Youi \n").press_twice(Key::Kana, "");
+    assert_eq!((s.preedit(), s.committed.as_str()), ("▼用意".into(), ""));
+    assert!(s.last.as_ref().unwrap().candidates.is_some());
+    s.typ(" \n");
+    assert_eq!(s.take(), "容易");
+}
+
+#[test]
+fn kana_typed_after_the_word_is_converted_with_it() {
+    let mut s = Session::new();
+    s.typ("Kyou \nha").press_twice(Key::Kana, "");
+    assert_eq!(s.preedit(), "▼今日は");
+    s.key(Key::Escape);
+    assert_eq!((s.preedit(), s.committed.as_str()), ("は".into(), "今日"));
+    s.press_twice(Key::Kana, "");
+    assert_eq!(s.preedit(), "▼今日は");
+    let out = s.engine.commit();
+    assert_eq!(out.commit, "今日は");
+}
+
+#[test]
+fn held_kana_is_converted_by_itself() {
+    let mut s = Session::new();
+    s.typ("kyouha ").press_twice(Key::Kana, "");
+    assert_eq!((s.preedit(), s.list()), ("▼今日は ".into(), None));
+    s.key(Key::Escape);
+    assert_eq!((s.preedit(), s.take()), ("きょうは ".into(), "".into()));
+    s.press_twice(Key::Eisu, "");
+    assert_eq!(s.take(), "kyouha ");
+
+    s.key(Key::Kana).typ("kyouha").press_twice(Key::Kana, "");
+    s.press_twice(Key::Eisu, "");
+    assert_eq!(s.take(), "kyouha");
+
+    // The application does not tell what is before the cursor.
+    s.key(Key::Kana).typ("Youi \nha").press_twice(Key::Kana, "");
+    s.key(Key::Escape);
+    s.committed = "別の文章".into();
+    s.press_twice(Key::Kana, "").typ("\n");
+    assert!(s.take().starts_with("別の文章"));
+    assert_eq!(s.preedit(), "");
+}
+
+#[test]
+fn only_quick_presses_outside_composition_count_as_double() {
+    let press = |time_ms| KeyEvent {
+        time_ms,
+        ..Key::Kana.into()
+    };
+    let mut s = Session::new();
+    s.typ("Youi \n");
+    let mut needs_text = |keys: &[KeyEvent]| {
+        keys.iter()
+            .map(|&k| s.engine.handle(k).needs_text)
+            .last()
+            .unwrap()
+    };
+    assert!(!needs_text(&[press(Some(1000)), press(Some(1351))]));
+    assert!(!needs_text(&[press(None), press(None)]));
+    let between = Key::Char('a').into();
+    assert!(!needs_text(&[
+        press(Some(5000)),
+        between,
+        press(Some(5100))
+    ]));
+    let start = Key::Char('A').into();
+    assert!(!needs_text(&[start, press(Some(9000)), press(Some(9100))]));
+}
+
+#[test]
+fn nothing_is_replaced_when_the_text_differs() {
+    let mut s = Session::new();
+    s.typ("Youi \n");
+    s.committed = "別の文章".into();
+    s.press_twice(Key::Kana, "");
+    assert_eq!((s.preedit(), s.take()), ("".into(), "別の文章".into()));
+}
+
+#[test]
+fn eisu_twice_turns_kana_back_into_keys() {
+    for (keys, expected) in [
+        ("hello", "hello"),
+        ("hello world ", "hello world "),
+        ("test ", "test "),
+        ("quick n", "quick n"),
+        ("Hello", "Hello"),
+        ("Hello ", "Hello "),
+        ("Kyou  ", "Kyou "),
+        ("OkuRa", "OkuRa"),
+        ("/README", "README"),
+        ("/readme ", "readme"),
+        ("kaTest", "かTest"),
+        ("ka.test", "か。test"),
+        ("Atte test", "合ってtest"),
+        ("Kyouhaiitenki \n", "今日はいいてんき"),
+    ] {
+        let mut s = Session::new();
+        s.typ(keys).press_twice(Key::Eisu, "");
+        assert_eq!((s.preedit(), s.take()), ("".into(), expected.into()));
+        assert_eq!(s.engine.mode(), Mode::Direct);
+        s.press_twice(Key::Eisu, "");
+        assert_eq!(s.take(), "");
+    }
+}
+
+#[test]
+fn erased_kana_is_not_turned_back() {
+    let mut s = Session::new();
+    s.typ("hellp").key(Key::Backspace).typ("o ki");
+    s.key(Key::Backspace).typ("kya").key(Key::Backspace);
+    assert_eq!(s.preedit(), "へっlお き");
+    s.press_twice(Key::Eisu, "");
+    assert_eq!(s.take(), "hello ky");
+
+    s.key(Key::Kana).typ("Hello ").key(Key::Backspace);
+    s.press_twice(Key::Eisu, "");
+    assert_eq!(s.take(), "Hello");
+}
+
+#[test]
+fn reconverted_text_is_kept_by_eisu() {
+    let mut s = Session::new();
+    s.committed = "今日は".into();
+    s.press_twice(Key::Kana, "今日は")
+        .press_twice(Key::Eisu, "");
+    assert_eq!((s.preedit(), s.take()), ("".into(), "今日は".into()));
+}
+
+#[test]
+fn selected_text_is_converted_again() {
+    let mut s = Session::new();
+    s.committed = "あ今日は".into();
+    s.press_twice(Key::Kana, "今日は");
+    assert_eq!(
+        (s.preedit(), s.committed.as_str()),
+        ("▼今日は".into(), "あ")
+    );
+    s.typ(" \n");
+    assert_eq!(s.take(), "あ京は");
+
+    s.committed = "謎".into();
+    s.press_twice(Key::Kana, "謎");
+    assert_eq!((s.preedit(), s.take()), ("".into(), "謎".into()));
+}
+
+#[test]
+fn correction_counts_more_after_the_same_word_only() {
+    let mut s = Session::new();
+    s.typ("Tenki \nYoui \n").press_twice(Key::Kana, "");
+    s.typ(" \n");
+    assert_eq!(s.take(), "天気容易");
+    s.typ("Tenki \nYoui ");
+    assert_eq!(s.preedit(), "▼容易");
+    s.key(Key::Escape).key(Key::Escape);
+    s.engine.forget_context();
+    s.typ("Youi ");
+    assert_eq!(s.preedit(), "▼用意");
+}
+
+#[test]
+fn correction_takes_back_the_use_of_the_wrong_word() {
+    let history = Arc::new(History::in_memory());
+    let user = Arc::new(UserDictionary::in_memory(dict()));
+    let mut s = Session::new();
+    s.engine = Engine::with_user_data(user, history.clone(), Config::default());
+    let weight = |surface: &str| {
+        let word = HistoryWord {
+            reading: "ようい".into(),
+            surface: surface.into(),
+        };
+        history.weight(&word, None).round()
+    };
+    s.typ("Youi \n").press_twice(Key::Kana, "").typ("\n");
+    assert_eq!((weight("用意"), weight("容易")), (1.0, 0.0));
+    s.press_twice(Key::Kana, "").typ(" \n");
+    assert_eq!((weight("用意"), weight("容易")), (0.0, 1.0));
 }
 
 #[test]

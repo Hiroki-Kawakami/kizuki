@@ -27,6 +27,7 @@ extension InputMode {
 @objc(InputController)
 final class InputController: IMKInputController {
     private static let noReplacement = NSRange(location: NSNotFound, length: NSNotFound)
+    private static let maxTextLength = 500
 
     private let engine = ConversionDictionary.shared.map(Engine.init)
     private var systemMode: InputMode?
@@ -56,7 +57,43 @@ final class InputController: IMKInputController {
         }
         let output = engine.handle(KizukiKeyEvent(event))
         apply(output, to: client)
+        if output.needsText {
+            supplyText(to: engine, from: client)
+        }
         return output.consumed
+    }
+
+    private func supplyText(to engine: Engine, from client: IMKTextInput) {
+        var selection = client.selectedRange()
+        if hasMarkedText {
+            selection = NSRange(location: client.markedRange().location, length: 0)
+        }
+        guard selection.location != NSNotFound else {
+            apply(engine.supplyText(selected: "", before: ""), to: client)
+            return
+        }
+        func text(_ range: NSRange) -> String {
+            guard range.length > 0 else { return "" }
+            return client.attributedSubstring(from: range)?.string ?? ""
+        }
+        let start = max(0, selection.location - Self.maxTextLength)
+        let before = text(NSRange(location: start, length: selection.location - start))
+        let selected = text(
+            NSRange(
+                location: selection.location, length: min(selection.length, Self.maxTextLength)))
+        // Without this, what is before a selection that cannot be read would be replaced.
+        let isReadable = selection.length == 0 || !selected.isEmpty
+        let output = engine.supplyText(selected: selected, before: isReadable ? before : "")
+        let length = output.replaces.utf16.count
+        let end = NSMaxRange(selection)
+        if length > 0, hasMarkedText {
+            // Applications differ in what a replacement range means while there is marked text.
+            client.setMarkedText(
+                "", selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: Self.noReplacement)
+            hasMarkedText = false
+        }
+        apply(output, to: client, replacing: NSRange(location: end - length, length: length))
     }
 
     override func setValue(_ value: Any!, forTag tag: Int, client sender: Any!) {
@@ -86,19 +123,23 @@ final class InputController: IMKInputController {
         super.hidePalettes()
     }
 
-    private func apply(_ output: EngineOutput, to client: IMKTextInput) {
+    private func apply(
+        _ output: EngineOutput, to client: IMKTextInput, replacing range: NSRange = noReplacement
+    ) {
+        var range = output.replaces.isEmpty ? Self.noReplacement : range
         if !output.error.isEmpty {
             NSLog("kizuki: user data: %@", output.error)
         }
         if !output.commit.isEmpty {
-            client.insertText(output.commit, replacementRange: Self.noReplacement)
+            client.insertText(output.commit, replacementRange: range)
+            range = Self.noReplacement
             hasMarkedText = false
         }
         if !output.preedit.isEmpty || hasMarkedText {
             let text = Self.markedText(output.preedit)
             client.setMarkedText(
                 text, selectionRange: NSRange(location: text.length, length: 0),
-                replacementRange: Self.noReplacement)
+                replacementRange: range)
             hasMarkedText = !output.preedit.isEmpty
         }
         updateCandidates(output.candidates, client: client)

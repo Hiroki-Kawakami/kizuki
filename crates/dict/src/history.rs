@@ -50,8 +50,8 @@ struct Key {
     previous: Option<HistoryWord>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Usage {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
     count: f64,
     day: u32,
     boost: i32,
@@ -136,6 +136,25 @@ impl History {
         let usage = state.entries.entry(key(word, previous)).or_default();
         usage.count = usage.weight(today) + 1.0;
         usage.day = today;
+        self.schedule_save(state);
+    }
+
+    /// Puts back what `usage` returned earlier.
+    pub fn restore(
+        self: &Arc<Self>,
+        word: &HistoryWord,
+        previous: Option<&HistoryWord>,
+        usage: Option<Usage>,
+    ) {
+        let state = &mut *self.lock();
+        match usage {
+            Some(usage) => state.entries.insert(key(word, previous), usage),
+            None => state.entries.remove(&key(word, previous)),
+        };
+        self.schedule_save(state);
+    }
+
+    fn schedule_save(self: &Arc<Self>, state: &mut State) {
         if self.path.is_some() && !state.save_scheduled {
             state.save_scheduled = true;
             let history = self.clone();
@@ -226,7 +245,7 @@ impl History {
         state.entries.retain(|_, u| u.weight(today) >= MIN_WEIGHT);
     }
 
-    fn usage(&self, word: &HistoryWord, previous: Option<&HistoryWord>) -> Option<Usage> {
+    pub fn usage(&self, word: &HistoryWord, previous: Option<&HistoryWord>) -> Option<Usage> {
         self.lock().entries.get(&key(word, previous)).copied()
     }
 

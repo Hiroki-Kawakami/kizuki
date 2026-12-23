@@ -13,6 +13,7 @@ extension KizukiKeyEvent {
         if flags.contains(.control) { modifiers |= KizukiModifiers(KIZUKI_MODIFIER_CTRL) }
         if flags.contains(.option) { modifiers |= KizukiModifiers(KIZUKI_MODIFIER_ALT) }
         if flags.contains(.command) { modifiers |= KizukiModifiers(KIZUKI_MODIFIER_META) }
+        time_ms = event.isARepeat ? 0 : UInt64(event.timestamp * 1000)
 
         switch Int(event.keyCode) {
         case kVK_Space: key = KizukiKey(KIZUKI_KEY_SPACE)

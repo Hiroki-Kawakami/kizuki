@@ -34,12 +34,12 @@ macro_rules! constants {
 fn header_matches_rust() {
     let mut expected = structs! {
         KizukiStr { ptr, len }
-        KizukiKeyEvent { key, character, modifiers }
+        KizukiKeyEvent { key, character, modifiers, time_ms }
         KizukiSegment { text, kind }
         KizukiCandidate { text, key }
         KizukiOutput {
-            consumed, mode, commit, preedit, preedit_len, candidates, candidates_len,
-            candidate_selected, candidate_position, candidate_total, error,
+            consumed, needs_text, mode, replaces, commit, preedit, preedit_len, candidates,
+            candidates_len, candidate_selected, candidate_position, candidate_total, error,
         }
     };
     expected.extend(constants![

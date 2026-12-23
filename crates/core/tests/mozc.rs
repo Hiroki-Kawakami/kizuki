@@ -45,6 +45,20 @@ fn mozc_dictionary() {
     history(&conv);
     symbols(&conv);
     single_words_come_before_compounds(&conv);
+    readings_of_written_text(&conv);
+}
+
+fn readings_of_written_text(conv: &Converter) {
+    for (text, reading) in [
+        ("今日は雨が降った", "きょうはあめがふった"),
+        ("自然言語処理", "しぜんげんごしょり"),
+        ("送らない", "おくらない"),
+        ("カタカナで書く", "かたかなでかく"),
+    ] {
+        let found = conv.reading_of(text).map(String::from_iter);
+        assert_eq!(found.as_deref(), Some(reading), "{text}");
+    }
+    assert_eq!(conv.reading_of("a\nb"), None);
 }
 
 fn single_words_come_before_compounds(conv: &Converter) {

@@ -67,7 +67,9 @@ struct CandidateList {
 
 struct EngineOutput {
     let consumed: Bool
+    let needsText: Bool
     let mode: InputMode
+    let replaces: String
     let commit: String
     let preedit: [PreeditSegment]
     let candidates: CandidateList?
@@ -89,6 +91,17 @@ final class Engine {
         EngineOutput(kizuki_engine_handle(handle, event).pointee)
     }
 
+    func supplyText(selected: String, before: String) -> EngineOutput {
+        var (selected, before) = (selected, before)
+        return selected.withUTF8 { selected in
+            before.withUTF8 { before in
+                let selected = KizukiStr(ptr: selected.baseAddress, len: selected.count)
+                let before = KizukiStr(ptr: before.baseAddress, len: before.count)
+                return EngineOutput(kizuki_engine_supply_text(handle, selected, before).pointee)
+            }
+        }
+    }
+
     func commit() -> EngineOutput {
         EngineOutput(kizuki_engine_commit(handle).pointee)
     }
@@ -106,7 +119,9 @@ final class Engine {
 extension EngineOutput {
     fileprivate init(_ raw: KizukiOutput) {
         consumed = raw.consumed
+        needsText = raw.needs_text
         mode = Int(raw.mode) == Int(KIZUKI_MODE_DIRECT) ? .direct : .kana
+        replaces = String(raw.replaces)
         commit = String(raw.commit)
         error = String(raw.error)
         preedit = UnsafeBufferPointer(start: raw.preedit, count: raw.preedit_len).map {

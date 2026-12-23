@@ -70,6 +70,7 @@ pub struct KizukiKeyEvent {
     pub key: u32,
     pub character: u32,
     pub modifiers: u32,
+    pub time_ms: u64,
 }
 
 #[repr(C)]
@@ -90,7 +91,9 @@ pub struct KizukiCandidate {
 #[derive(Clone, Copy)]
 pub struct KizukiOutput {
     pub consumed: bool,
+    pub needs_text: bool,
     pub mode: u32,
+    pub replaces: KizukiStr,
     pub commit: KizukiStr,
     pub preedit: *const KizukiSegment,
     pub preedit_len: usize,
@@ -106,6 +109,17 @@ const EMPTY: KizukiStr = KizukiStr {
     ptr: ptr::null(),
     len: 0,
 };
+
+impl KizukiStr {
+    /// Empty if the bytes are not UTF-8.
+    unsafe fn as_str<'a>(self) -> &'a str {
+        if self.len == 0 {
+            return "";
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
+        std::str::from_utf8(bytes).unwrap_or_default()
+    }
+}
 
 impl From<&String> for KizukiStr {
     fn from(s: &String) -> Self {
@@ -140,6 +154,7 @@ impl From<KizukiKeyEvent> for KeyEvent {
                 alt: event.modifiers & KIZUKI_MODIFIER_ALT != 0,
                 meta: event.modifiers & KIZUKI_MODIFIER_META != 0,
             },
+            time_ms: Some(event.time_ms).filter(|&t| t != 0),
         }
     }
 }
@@ -172,6 +187,8 @@ impl KizukiEngine {
             .collect();
         self.raw = KizukiOutput {
             consumed: output.consumed,
+            needs_text: output.needs_text,
+            replaces: (&output.replaces).into(),
             mode: match output.mode {
                 Mode::Direct => KIZUKI_MODE_DIRECT,
                 Mode::Kana => KIZUKI_MODE_KANA,
@@ -270,6 +287,8 @@ pub unsafe extern "C" fn kizuki_engine_new(
         candidates: Vec::new(),
         raw: KizukiOutput {
             consumed: false,
+            needs_text: false,
+            replaces: EMPTY,
             mode: KIZUKI_MODE_DIRECT,
             commit: EMPTY,
             preedit: ptr::null(),
@@ -300,6 +319,18 @@ pub unsafe extern "C" fn kizuki_engine_handle(
 ) -> *const KizukiOutput {
     let engine = unsafe { &mut *engine };
     let output = engine.engine.handle(event.into());
+    engine.publish(output)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kizuki_engine_supply_text(
+    engine: *mut KizukiEngine,
+    selected: KizukiStr,
+    before: KizukiStr,
+) -> *const KizukiOutput {
+    let engine = unsafe { &mut *engine };
+    let (selected, before) = unsafe { (selected.as_str(), before.as_str()) };
+    let output = engine.engine.supply_text(selected, before);
     engine.publish(output)
 }
 

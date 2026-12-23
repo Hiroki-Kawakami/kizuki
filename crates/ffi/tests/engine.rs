@@ -39,6 +39,44 @@ fn event(key: u32, character: char) -> KizukiKeyEvent {
         key,
         character: character as u32,
         modifiers: 0,
+        time_ms: 0,
+    }
+}
+
+#[test]
+fn converts_again_through_the_c_abi() {
+    unsafe {
+        let dict = kizuki_dictionary_load(dictionary_file().as_ptr(), ptr::null_mut(), 0);
+        let engine = kizuki_engine_new(dict);
+        kizuki_dictionary_free(dict);
+        for c in "Kaki".chars() {
+            kizuki_engine_handle(engine, event(KIZUKI_KEY_CHAR, c));
+        }
+        kizuki_engine_handle(engine, event(KIZUKI_KEY_SPACE, '\0'));
+        kizuki_engine_handle(engine, event(KIZUKI_KEY_ENTER, '\0'));
+        let mut needs_text = false;
+        for time_ms in [1000, 1200] {
+            let kana = KizukiKeyEvent {
+                time_ms,
+                ..event(KIZUKI_KEY_KANA, '\0')
+            };
+            needs_text = (*kizuki_engine_handle(engine, kana)).needs_text;
+        }
+        assert!(needs_text);
+        let nothing = KizukiStr {
+            ptr: ptr::null(),
+            len: 0,
+        };
+        let before = "生牡蠣";
+        let before = KizukiStr {
+            ptr: before.as_ptr(),
+            len: before.len(),
+        };
+        let out = &*kizuki_engine_supply_text(engine, nothing, before);
+        assert_eq!(text(out.replaces), "牡蠣");
+        let preedit = std::slice::from_raw_parts(out.preedit, out.preedit_len);
+        assert_eq!(text(preedit[0].text), "▼牡蠣");
+        kizuki_engine_free(engine);
     }
 }
 

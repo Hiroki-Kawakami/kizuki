@@ -52,6 +52,11 @@ typedef struct {
     /* Unicode code point with Shift applied, for KIZUKI_KEY_CHAR only. */
     uint32_t character;
     KizukiModifiers modifiers;
+    /*
+     * Milliseconds from any fixed point. 0 for a key that must not count as pressed twice in a row,
+     * such as one held down.
+     */
+    uint64_t time_ms;
 } KizukiKeyEvent;
 
 typedef uint32_t KizukiMode;
@@ -83,7 +88,14 @@ typedef struct {
 typedef struct {
     /* When false, insert `commit` and then let the application handle the key. */
     bool consumed;
+    /* When true, call kizuki_engine_supply_text right away. */
+    bool needs_text;
     KizukiMode mode;
+    /*
+     * Text that `commit` and `preedit` take the place of: the selection if there is one, or else what
+     * is right before the text being composed. Empty when nothing is replaced.
+     */
+    KizukiStr replaces;
     KizukiStr commit;
     const KizukiSegment *preedit;
     size_t preedit_len;
@@ -120,13 +132,23 @@ void kizuki_engine_free(KizukiEngine *engine);
 /* The returned output belongs to the engine and is valid until the next call on it. */
 const KizukiOutput *kizuki_engine_handle(KizukiEngine *engine, KizukiKeyEvent event);
 
-/* Commits whatever is being composed, for when input ends without a key such as on focus loss. */
+/*
+ * Answers `needs_text` with the selected text and what is right before it, or before what is being
+ * composed when nothing is selected. Both are UTF-8, and empty if the application does not tell.
+ */
+const KizukiOutput *kizuki_engine_supply_text(KizukiEngine *engine, KizukiStr selected,
+                                              KizukiStr before);
+
+/*
+ * Commits whatever is being composed, for when input ends without a key such as on focus loss.
+ * Text being converted again is put back as it was.
+ */
 const KizukiOutput *kizuki_engine_commit(KizukiEngine *engine);
 
 /* Stops relating the next word to the last one, for when the cursor may have moved without a key. */
 void kizuki_engine_forget_context(KizukiEngine *engine);
 
-/* Switches the mode without a key press. */
+/* Switches the mode without a key press. What is being composed stays until the next key. */
 const KizukiOutput *kizuki_engine_set_mode(KizukiEngine *engine, KizukiMode mode);
 
 #ifdef __cplusplus

@@ -8,7 +8,9 @@ mod engine;
 mod kana;
 mod palette;
 mod ranking;
+mod reading;
 mod romaji;
+mod undo;
 
 #[cfg(test)]
 mod tests;
@@ -19,4 +21,4 @@ pub use engine::{
     SegmentKind,
 };
 pub use kizuki_dict::{Dictionary, History, UserDictionary};
-pub use ranking::Context;
+pub use ranking::{Context, Learned};

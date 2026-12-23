@@ -12,6 +12,7 @@ use crate::kana;
 use crate::palette::Palette;
 use crate::ranking::Context;
 use crate::romaji::Romaji;
+use crate::undo::{Origin, Recent, TypedKeys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -43,6 +44,9 @@ pub struct Modifiers {
 pub struct KeyEvent {
     pub key: Key,
     pub modifiers: Modifiers,
+    /// Milliseconds from any fixed point. None for a key that must not count as pressed twice in a row,
+    /// such as one held down.
+    pub time_ms: Option<u64>,
 }
 
 impl From<Key> for KeyEvent {
@@ -50,6 +54,7 @@ impl From<Key> for KeyEvent {
         KeyEvent {
             key,
             modifiers: Modifiers::default(),
+            time_ms: None,
         }
     }
 }
@@ -66,6 +71,8 @@ pub struct Config {
     pub select_keys: Vec<char>,
     /// The Space press, counted from the one that starts conversion, that opens the candidate list.
     pub list_on_space: usize,
+    /// The longest time between two presses of a mode key that count as a double press.
+    pub double_press_ms: u64,
 }
 
 impl Default for Config {
@@ -73,6 +80,7 @@ impl Default for Config {
         Config {
             select_keys: "123456789".chars().collect(),
             list_on_space: 2,
+            double_press_ms: 350,
         }
     }
 }
@@ -144,6 +152,11 @@ pub struct CandidateList {
 pub struct Output {
     /// False when the application should handle the key itself, after inserting `commit`.
     pub consumed: bool,
+    /// The caller should call `Engine::supply_text` right away.
+    pub needs_text: bool,
+    /// Text that `commit` and `preedit` take the place of: the selection if there is one, or else what is
+    /// right before the text being composed. Empty when nothing is replaced.
+    pub replaces: String,
     pub commit: String,
     pub preedit: Vec<PreeditSegment>,
     pub candidates: Option<CandidateList>,
@@ -189,7 +202,7 @@ impl Converting {
     fn rest_is_kana(&self) -> bool {
         let len = self.candidates[self.selected].len;
         (self.by_okurigana && len >= self.last_hint())
-            || self.reading[len..].iter().all(|&c| is_punctuation(c))
+            || self.reading[len..].iter().all(|&c| ends_words(c))
     }
 
     /// Whether the selected candidate extends into the last okurigana.
@@ -206,6 +219,11 @@ fn is_punctuation(c: char) -> bool {
     "、。,.!?！？".contains(c)
 }
 
+/// Punctuation or a space, which stays as it is after the last word.
+fn ends_words(c: char) -> bool {
+    is_punctuation(c) || c == ' '
+}
+
 /// Input of a word to register. While it is open, `Engine::state` belongs to that input and what it
 /// commits goes to `surface`.
 struct Registration {
@@ -219,14 +237,29 @@ struct Choices {
     selected: usize,
 }
 
+/// What `Engine::track_keys` compares with.
+struct Before {
+    len: usize,
+    is_idle: bool,
+    is_converting: bool,
+}
+
 pub struct Engine {
     converter: Converter,
     config: Config,
     mode: Mode,
     romaji: Romaji,
     state: State,
+    /// Kana typed outside ▽ that is not committed yet. Always empty unless `state` is idle, and during
+    /// a registration.
+    plain: String,
     registration: Option<Registration>,
     context: Context,
+    recent: Option<Recent>,
+    typed: TypedKeys,
+    origin: Option<Origin>,
+    last_mode_press: Option<(Key, u64)>,
+    awaits_text: bool,
     error: Option<String>,
 }
 
@@ -249,7 +282,13 @@ impl Engine {
             mode: Mode::Kana,
             romaji: Romaji::default(),
             state: State::Idle,
+            plain: String::new(),
             registration: None,
+            recent: None,
+            typed: TypedKeys::default(),
+            origin: None,
+            last_mode_press: None,
+            awaits_text: false,
             error: None,
         }
     }
@@ -259,17 +298,263 @@ impl Engine {
     }
 
     pub fn handle(&mut self, event: KeyEvent) -> Output {
+        self.awaits_text = false;
+        if self.is_double_press(event) && self.registration.is_none() {
+            match event.key {
+                Key::Kana if matches!(self.state, State::Idle) => return self.convert_again(),
+                Key::Eisu if self.is_composing() => return self.commit_as_typed(),
+                _ => {}
+            }
+        }
         let mut commit = String::new();
         let consumed = if self.registration.is_some() {
             self.registering(event, &mut commit);
+            self.typed = if self.is_composing() {
+                TypedKeys::unknown()
+            } else {
+                TypedKeys::default()
+            };
             true
         } else {
-            self.dispatch(event, &mut commit)
+            let before = Before {
+                len: self.typed_len(),
+                is_idle: matches!(self.state, State::Idle),
+                is_converting: matches!(self.state, State::Converting(_)),
+            };
+            let consumed = self.dispatch(event, &mut commit);
+            if consumed {
+                self.track_keys(event, before, &commit);
+            } else {
+                self.typed.reset();
+            }
+            consumed
         };
+        self.record(&commit);
         if !consumed {
             self.forget_context();
+            self.recent = None;
         }
         self.output(consumed, commit)
+    }
+
+    fn is_composing(&self) -> bool {
+        !matches!(self.state, State::Idle)
+            || !self.plain.is_empty()
+            || !self.romaji.pending().is_empty()
+    }
+
+    /// The length of what is being composed, without pending romaji.
+    fn typed_len(&self) -> usize {
+        match &self.state {
+            State::Idle => self.plain.chars().count(),
+            State::Composing(c) => c.reading.len(),
+            State::Converting(c) => c.reading.len(),
+            State::Searching(_) => 0,
+        }
+    }
+
+    /// Updates `typed` by how the event changed what is being composed.
+    fn track_keys(&mut self, event: KeyEvent, mut before: Before, commit: &str) {
+        let is_idle = matches!(self.state, State::Idle);
+        let is_composing = self.is_composing();
+        if self.typed.take_settled() || matches!(event.key, Key::Kana | Key::Eisu) {
+            return;
+        }
+        if !commit.is_empty() || before.is_idle && !is_idle {
+            self.typed.reset();
+            before.len = 0;
+            if !is_composing {
+                return;
+            }
+        }
+        let typed = match event.key {
+            _ if event.modifiers != Modifiers::default() => None,
+            Key::Char(c) => Some(c),
+            // Further presses choose a candidate.
+            Key::Space if !(before.is_converting && self.typed.ends_with_space()) => Some(' '),
+            _ => None,
+        };
+        if typed.is_none() && !is_composing {
+            self.typed.reset();
+            return;
+        }
+        let pending = self.romaji.pending().chars().count();
+        let len = self.typed_len();
+        if let Some(c) = typed {
+            self.typed.press(c);
+        }
+        if typed.is_some() || len > before.len {
+            self.typed.complete(pending, len.saturating_sub(before.len));
+        } else {
+            self.typed.erase(before.len - len);
+            self.typed.truncate_pending(pending);
+        }
+        if before.is_converting && matches!(self.state, State::Composing(_)) {
+            self.typed.drop_space();
+        }
+    }
+
+    /// Commits what is being composed as the keys it was typed with, or as it is if they are not known.
+    fn commit_as_typed(&mut self) -> Output {
+        let typed = match &self.state {
+            State::Composing(c) if c.ascii => Some(c.reading.iter().collect()),
+            State::Converting(c) if c.ascii => Some(c.reading.iter().collect()),
+            _ => self.typed.text(),
+        };
+        let commit = match typed {
+            Some(keys) => {
+                self.state = State::Idle;
+                self.plain.clear();
+                self.romaji.clear();
+                self.recent = None;
+                keys
+            }
+            None => self.take_visible(),
+        };
+        self.typed.reset();
+        self.record(&commit);
+        self.forget_context();
+        self.output(true, commit)
+    }
+
+    fn convert_again(&mut self) -> Output {
+        let kana = self.romaji.flush();
+        self.typed.complete(0, kana.chars().count());
+        self.plain.push_str(&kana);
+        let recent = self.recent.as_ref();
+        if self.plain.is_empty() || recent.is_some_and(|r| r.whole_reading(&self.plain).is_some()) {
+            self.awaits_text = true;
+        } else {
+            self.convert_plain();
+        }
+        Output {
+            needs_text: self.awaits_text,
+            ..self.output(true, String::new())
+        }
+    }
+
+    fn convert_plain(&mut self) {
+        let plain = std::mem::take(&mut self.plain);
+        let converting = self.convert_words(plain.chars().collect(), Vec::new());
+        self.state = State::Converting(converting);
+        self.origin = Some(Origin {
+            text: String::new(),
+            plain,
+            recent: None,
+            typed: self.typed.clone(),
+        });
+    }
+
+    fn is_double_press(&mut self, event: KeyEvent) -> bool {
+        let last = self.last_mode_press.take();
+        if !matches!(event.key, Key::Kana | Key::Eisu) {
+            return false;
+        }
+        let Some(time) = event.time_ms else {
+            return false;
+        };
+        if let Some((key, last_time)) = last
+            && key == event.key
+            && time.saturating_sub(last_time) <= self.config.double_press_ms
+        {
+            return true;
+        }
+        self.last_mode_press = Some((event.key, time));
+        false
+    }
+
+    fn record(&mut self, commit: &str) {
+        if self.registration.is_some() {
+            return;
+        }
+        if let Some(recent) = &mut self.recent {
+            recent.record(commit);
+        }
+        if matches!(self.state, State::Idle) {
+            self.origin = None;
+        }
+    }
+
+    /// Answers `Output::needs_text` with the selected text and what is right before it, or before what is
+    /// being composed when nothing is selected. Both are empty if the application does not tell.
+    pub fn supply_text(&mut self, selected: &str, before: &str) -> Output {
+        let mut replaced = None;
+        if std::mem::take(&mut self.awaits_text) {
+            replaced = if selected.is_empty() {
+                self.reconvert_recent(before)
+            } else {
+                self.reconvert_selection(selected)
+            };
+            if replaced.is_none() && !self.plain.is_empty() {
+                self.convert_plain();
+            }
+        }
+        Output {
+            replaces: replaced.unwrap_or_default(),
+            ..self.output(true, String::new())
+        }
+    }
+
+    fn reconvert_selection(&mut self, selected: &str) -> Option<String> {
+        self.refresh_user_data();
+        let reading = self.converter.reading_of(selected)?;
+        self.forget_context();
+        self.recent = None;
+        let converting = self.convert_words(reading, Vec::new());
+        self.show_again(converting, selected);
+        self.origin = Some(Origin {
+            text: selected.to_owned(),
+            plain: String::new(),
+            recent: None,
+            typed: TypedKeys::default(),
+        });
+        self.typed = TypedKeys::unknown();
+        Some(selected.to_owned())
+    }
+
+    fn reconvert_recent(&mut self, before: &str) -> Option<String> {
+        let recent = self.recent.take_if(|r| before.ends_with(&r.text))?;
+        let reading = recent.whole_reading(&self.plain)?;
+        let plain = std::mem::take(&mut self.plain);
+        self.context = recent.context.clone();
+        let converting = if recent.ascii {
+            let ascii: String = reading.iter().collect();
+            let candidates = self.converter.convert_ascii(&ascii, &self.context);
+            self.start_converting(reading, candidates, true)
+        } else {
+            self.convert_words(reading, recent.hints.clone())
+        };
+        self.show_again(converting, &format!("{}{plain}", recent.text));
+        let text = recent.text.clone();
+        self.origin = Some(Origin {
+            text: text.clone(),
+            plain,
+            recent: Some(recent),
+            typed: self.typed.clone(),
+        });
+        self.typed = TypedKeys::unknown();
+        Some(text)
+    }
+
+    /// Converts all but the punctuation at the end.
+    fn convert_words(&mut self, mut reading: Vec<char>, hints: Vec<usize>) -> Converting {
+        let len = reading.iter().rposition(|&c| !ends_words(c));
+        let rest = reading.split_off(len.map_or(reading.len(), |i| i + 1));
+        let mut converting = self.convert(reading, hints);
+        converting.reading.extend(rest);
+        converting.by_okurigana = !converting.hints.is_empty();
+        converting
+    }
+
+    /// Opens the list at the candidate that `text` was written with.
+    fn show_again(&mut self, mut converting: Converting, text: &str) {
+        let candidates = converting.candidates.iter().enumerate();
+        converting.selected = candidates
+            .filter(|(_, c)| text.starts_with(&c.surface))
+            .max_by_key(|(i, c)| (c.len, std::cmp::Reverse(*i)))
+            .map_or(0, |(i, _)| i);
+        converting.list_open = true;
+        self.state = State::Converting(converting);
     }
 
     /// Stops relating the next word to the last one, for when the cursor may have moved without a key.
@@ -278,17 +563,46 @@ impl Engine {
     }
 
     /// Commits whatever is being composed, for when input ends without a key such as on focus loss.
-    /// A registration is abandoned and its reading committed.
+    /// A registration is abandoned and its reading committed. Text being converted again is put back.
     pub fn commit(&mut self) -> Output {
-        let mut commit = self.take_visible();
-        if let Some(r) = self.registration.take() {
-            commit = r.origin.reading.iter().collect();
+        self.awaits_text = false;
+        let mut commit = String::new();
+        if self.origin.is_some() {
+            self.registration = None;
+            self.put_back(&mut commit);
+            commit.push_str(&self.take_visible());
+        } else {
+            commit = self.take_visible();
+            if let Some(r) = self.registration.take() {
+                commit = r.origin.reading.iter().collect();
+                self.recent = None;
+            }
         }
+        self.typed.reset();
+        self.record(&commit);
         self.forget_context();
         self.output(true, commit)
     }
 
-    /// Switches the mode without a key press. Leaving kana mode commits whatever is being composed.
+    fn put_back(&mut self, commit: &mut String) {
+        self.state = State::Idle;
+        self.romaji.clear();
+        let Some(origin) = self.origin.take() else {
+            return;
+        };
+        self.plain = origin.plain;
+        self.typed.settle(origin.typed);
+        if !origin.text.is_empty() {
+            commit.push_str(&origin.text);
+            self.recent = origin.recent.map(|recent| Recent {
+                text: String::new(),
+                ..recent
+            });
+            self.forget_context();
+        }
+    }
+
+    /// Switches the mode without a key press. What is being composed stays until the next key.
     pub fn set_mode(&mut self, mode: Mode) -> Output {
         let mut commit = String::new();
         self.switch_mode(mode, &mut commit);
@@ -296,6 +610,7 @@ impl Engine {
             r.surface.push_str(&commit);
             commit.clear();
         }
+        self.record(&commit);
         self.output(true, commit)
     }
 
@@ -385,6 +700,10 @@ impl Engine {
         if let Some(r) = self.registration.take() {
             commit.push_str(&r.surface);
         }
+        if let Some(recent) = self.origin.take().and_then(|o| o.recent) {
+            self.converter.unlearn(&recent.learned);
+        }
+        self.recent = None;
         self.forget_context();
         self.mode = Mode::Kana;
         if let Err(e) = self.converter.user_dictionary().add(word) {
@@ -394,8 +713,10 @@ impl Engine {
 
     fn switch_mode(&mut self, mode: Mode, commit: &mut String) {
         if mode == Mode::Direct {
-            commit.push_str(&self.take_visible());
-            if self.registration.is_none() {
+            if self.registration.is_some() || matches!(self.state, State::Searching(_)) {
+                commit.push_str(&self.take_visible());
+            }
+            if self.registration.is_none() && !self.is_composing() {
                 self.forget_context();
             }
         }
@@ -414,10 +735,21 @@ impl Engine {
             }
             _ => {}
         }
-        if self.mode == Mode::Direct {
-            return false;
-        }
         let m = event.modifiers;
+        if self.mode == Mode::Direct {
+            if self.registration.is_some() || !self.is_composing() {
+                return false;
+            }
+            let is_enter = event.key == Key::Enter && m == Modifiers::default();
+            if is_enter
+                || m != Modifiers::default()
+                || matches!(event.key, Key::Char(_) | Key::Space)
+            {
+                commit.push_str(&self.take_visible());
+                self.forget_context();
+                return is_enter;
+            }
+        }
         if let Key::Char(ch) = event.key
             && m.ctrl
             && !(m.alt || m.meta)
@@ -429,13 +761,17 @@ impl Engine {
             commit.push_str(&self.take_visible());
             return false;
         }
+        if event.key == Key::Escape
+            && self.registration.is_none()
+            && self.origin.is_some()
+            && matches!(self.state, State::Composing(_) | State::Converting(_))
+        {
+            self.put_back(commit);
+            return true;
+        }
         match std::mem::replace(&mut self.state, State::Idle) {
-            State::Idle => {
-                let start = commit.len();
-                let consumed = self.idle(event.key, commit);
-                self.follow_with_kana(&commit[start..]);
-                consumed
-            }
+            State::Idle if self.registration.is_some() => self.idle(event.key, commit),
+            State::Idle => self.typing_plain(event.key, commit),
             State::Composing(c) => self.composing(c, event.key, commit),
             State::Converting(c) => self.converting(c, event.key, commit),
             State::Searching(p) => self.searching(p, event.key, commit),
@@ -505,12 +841,46 @@ impl Engine {
         }
     }
 
-    fn learn(&mut self, c: &Converting) {
-        if self.registration.is_none() {
-            self.converter
-                .learn(&c.candidates, c.selected, &self.context);
-            self.context = self.converter.context_after(&c.candidates[c.selected]);
+    /// `start` is where the candidate begins in the text being committed.
+    fn learn(&mut self, c: &Converting, start: usize) {
+        if self.registration.is_some() {
+            return;
         }
+        let chosen = &c.candidates[c.selected];
+        let converter = &self.converter;
+        let mut text = chosen.surface.clone();
+        text.extend(&c.reading[chosen.len..]);
+        let learned = match self.origin.take() {
+            Some(origin)
+                if !origin.text.is_empty() && origin.text.clone() + &origin.plain == text =>
+            {
+                origin.recent.map(|r| r.learned).unwrap_or_default()
+            }
+            Some(Origin {
+                recent: Some(recent),
+                ..
+            }) => {
+                converter.unlearn(&recent.learned);
+                converter.learn_correction(&c.candidates, c.selected, &self.context)
+            }
+            _ => converter.learn(&c.candidates, c.selected, &self.context),
+        };
+        let context = converter.context_after(chosen);
+        self.recent = Some(Recent {
+            reading: c.reading[..chosen.len].to_vec(),
+            hints: c
+                .hints
+                .iter()
+                .copied()
+                .filter(|&p| p <= chosen.len)
+                .collect(),
+            ascii: c.ascii,
+            surface: chosen.surface.clone(),
+            context: std::mem::replace(&mut self.context, context),
+            learned,
+            text: String::new(),
+            start: Some(start),
+        });
     }
 
     fn commit_katakana(&mut self, reading: &[char], commit: &mut String) {
@@ -518,6 +888,50 @@ impl Engine {
         if self.registration.is_none() {
             self.forget_context();
         }
+    }
+
+    fn typing_plain(&mut self, key: Key, commit: &mut String) -> bool {
+        let has_pending = !self.romaji.pending().is_empty();
+        if let Key::Char(_) = key {
+            let mut text = String::new();
+            self.idle(key, &mut text);
+            self.plain.push_str(&text);
+            if !matches!(self.state, State::Idle) || text.ends_with(['、', '。', '！', '？']) {
+                self.commit_plain(commit);
+            }
+            return true;
+        }
+        if !has_pending && self.plain.is_empty() {
+            return false;
+        }
+        match key {
+            Key::Space => {
+                self.plain.push_str(&self.romaji.flush());
+                self.plain.push(' ');
+            }
+            Key::Enter => {
+                self.plain.push_str(&self.romaji.flush());
+                self.commit_plain(commit);
+            }
+            Key::Backspace if has_pending => {
+                self.romaji.pop();
+            }
+            Key::Backspace => {
+                self.plain.pop();
+            }
+            Key::Escape => {
+                self.romaji.clear();
+                self.plain.clear();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn commit_plain(&mut self, commit: &mut String) {
+        let plain = std::mem::take(&mut self.plain);
+        self.follow_with_kana(&plain);
+        commit.push_str(&plain);
     }
 
     fn idle(&mut self, key: Key, commit: &mut String) -> bool {
@@ -869,7 +1283,7 @@ impl Engine {
     }
 
     fn commit_selected(&mut self, c: Converting, commit: &mut String) {
-        self.learn(&c);
+        self.learn(&c, commit.len());
         let cand = &c.candidates[c.selected];
         commit.push_str(&cand.surface);
         if c.rest_is_kana() {
@@ -878,6 +1292,7 @@ impl Engine {
             commit.push_str(&rest);
         } else if cand.len < c.reading.len() {
             let len = cand.len;
+            self.typed.settle(TypedKeys::unknown());
             self.state = State::Composing(Composing {
                 reading: c.reading[len..].to_vec(),
                 hints: c
@@ -918,13 +1333,16 @@ impl Engine {
     fn take_visible(&mut self) -> String {
         let mut text = String::new();
         match std::mem::replace(&mut self.state, State::Idle) {
-            State::Idle => text.push_str(&self.romaji.flush()),
+            State::Idle => {
+                text = std::mem::take(&mut self.plain);
+                text.push_str(&self.romaji.flush());
+            }
             State::Composing(c) => {
                 text.extend(c.reading.iter());
                 text.push_str(&self.romaji.flush());
             }
             State::Converting(c) => {
-                self.learn(&c);
+                self.learn(&c, 0);
                 let cand = &c.candidates[c.selected];
                 text.push_str(&cand.surface);
                 text.extend(c.reading[cand.len..].iter());
@@ -956,7 +1374,14 @@ impl Engine {
         }
         let pending = self.romaji.pending();
         match &self.state {
-            State::Idle => {}
+            State::Idle => {
+                if !self.plain.is_empty() {
+                    preedit.push(PreeditSegment {
+                        text: self.plain.clone(),
+                        kind: SegmentKind::Composing,
+                    });
+                }
+            }
             State::Composing(c) => {
                 preedit.push(PreeditSegment {
                     text: format!("▽{}", with_hints(&c.reading, &c.hints, 0)),
@@ -1010,6 +1435,8 @@ impl Engine {
         }
         Output {
             consumed,
+            needs_text: false,
+            replaces: String::new(),
             commit,
             preedit,
             candidates,

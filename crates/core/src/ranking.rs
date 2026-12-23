@@ -5,7 +5,7 @@
 
 //! Reordering of candidates by what the user chose before.
 
-use kizuki_dict::HistoryWord;
+use kizuki_dict::{HistoryWord, Usage};
 
 use crate::convert::{BOS_EOS, Candidate, Converter, Word, kanji_len};
 
@@ -19,7 +19,9 @@ const MARGIN: i32 = 200;
 /// The least a word gains after a word it is known to follow.
 const PAIR_BOOST: i32 = 3000;
 /// Kana typed since the last word, beyond which the next word is not considered to follow it.
-const MAX_TAIL: usize = 10;
+pub(crate) const MAX_TAIL: usize = 10;
+/// How many uses after the previous word a correction counts for.
+const CORRECTION_USES: usize = 2;
 /// Uses of a symbol under any reading are also counted under this one.
 const SYMBOL_READING: &str = "";
 
@@ -30,6 +32,10 @@ pub struct Context {
     /// Kana after the last word, committed without conversion.
     tail: String,
 }
+
+/// What the history held before a choice was recorded.
+#[derive(Clone, Debug, Default)]
+pub struct Learned(Vec<(HistoryWord, Option<HistoryWord>, Option<Usage>)>);
 
 impl Context {
     pub fn push_kana(&mut self, text: &str) {
@@ -76,25 +82,62 @@ impl Converter {
     }
 
     /// Records that `candidates[selected]` was chosen after `context`.
-    pub fn learn(&self, candidates: &[Candidate], selected: usize, context: &Context) {
+    pub fn learn(&self, candidates: &[Candidate], selected: usize, context: &Context) -> Learned {
+        self.learn_uses(candidates, selected, context, 1)
+    }
+
+    /// The same for a choice that replaces a wrong one. It counts more after the same word only, so that
+    /// a correction in one context does not affect the others.
+    pub fn learn_correction(
+        &self,
+        candidates: &[Candidate],
+        selected: usize,
+        context: &Context,
+    ) -> Learned {
+        self.learn_uses(candidates, selected, context, CORRECTION_USES)
+    }
+
+    pub fn unlearn(&self, learned: &Learned) {
+        for (word, previous, usage) in &learned.0 {
+            self.history().restore(word, previous.as_ref(), *usage);
+        }
+    }
+
+    fn learn_uses(
+        &self,
+        candidates: &[Candidate],
+        selected: usize,
+        context: &Context,
+        uses_after_previous: usize,
+    ) -> Learned {
         let history = self.history();
         let chosen = &candidates[selected];
         let words = self.content_words(chosen);
         let Some(first) = words.first() else {
-            return;
+            return Learned::default();
         };
         let previous = context.word.as_ref().filter(|_| !chosen.symbol);
-        for word in &words {
-            history.add_use(word, None);
+        let mut used: Vec<(HistoryWord, Option<HistoryWord>)> =
+            words.iter().map(|w| (w.clone(), None)).collect();
+        if chosen.symbol {
+            used.push((symbol_use(&chosen.surface), None));
         }
         if previous.is_some() {
-            history.add_use(first, previous);
+            used.push((first.clone(), previous.cloned()));
         }
-        if chosen.symbol {
-            self.learn_symbol(&chosen.surface);
+        let before = used.into_iter().map(|(word, previous)| {
+            let usage = history.usage(&word, previous.as_ref());
+            (word, previous, usage)
+        });
+        let learned = Learned(before.collect());
+        for (word, previous, _) in &learned.0 {
+            let uses = previous.as_ref().map_or(1, |_| uses_after_previous);
+            for _ in 0..uses {
+                history.add_use(word, previous.as_ref());
+            }
         }
         if chosen.registered {
-            return;
+            return learned;
         }
 
         let mut rivals = candidates
@@ -113,6 +156,7 @@ impl Converter {
         if let Some(rival) = rivals.next() {
             self.overtake(chosen, rival, previous);
         }
+        learned
     }
 
     pub fn learn_symbol(&self, surface: &str) {

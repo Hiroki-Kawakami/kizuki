@@ -14,7 +14,7 @@ use crate::kana;
 use crate::ranking::Context;
 
 const MAX_WORD_LEN: usize = 16;
-const UNKNOWN_COST: i32 = 20000;
+pub(crate) const UNKNOWN_COST: i32 = 20000;
 /// User words cost this much less than the cheapest dictionary word of the same reading, or than
 /// `USER_COST` when there is none.
 const USER_BONUS: i32 = 1000;
