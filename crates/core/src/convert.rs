@@ -30,6 +30,9 @@ const KANJI_AFTER_HINT_SCORE: i32 = 30000;
 const COMPOUND_SCORE: i32 = 1000;
 /// The same for compounds with a number, which are usually typed with digits instead.
 const NUMBER_COMPOUND_SCORE: i32 = 10000;
+/// For the whole reading in hiragana or katakana, which can be committed without converting. Most words in
+/// kanji come before it and most senseless combinations after it.
+const KANA_SCORE: i32 = 3000;
 /// Words worse than a compound by more than this are not listed next to it.
 const MAX_WORD_BEHIND_COMPOUND: i32 = 6000;
 const MAX_CANDIDATES: usize = 64;
@@ -166,7 +169,14 @@ impl Converter {
     /// User words read exactly as `reading` in their dictionary form come before everything else.
     /// Each position in `hints` is where okurigana begins, less than the length of `reading`. Candidates
     /// with only kana after it come first, and among them kanji ending right there is preferred.
-    pub fn convert(&self, reading: &[char], hints: &[usize], context: &Context) -> Vec<Candidate> {
+    /// `is_rest` tells that the phrases before `reading` were converted, so that it may well be kana.
+    pub fn convert(
+        &self,
+        reading: &[char],
+        hints: &[usize],
+        is_rest: bool,
+        context: &Context,
+    ) -> Vec<Candidate> {
         let n = reading.len();
         if n == 0 {
             return Vec::new();
@@ -266,7 +276,12 @@ impl Converter {
             }
         }
         let mut others = candidates.split_off(registered);
+        let hiragana: String = reading.iter().collect();
+        let katakana = kana::to_katakana(&hiragana);
         for c in others.iter_mut() {
+            if !is_rest && (c.surface == hiragana || c.surface == katakana) {
+                c.score += KANA_SCORE;
+            }
             if has_kanji_after_hint(c, hints) {
                 c.score += KANJI_AFTER_HINT_SCORE;
             }
@@ -276,11 +291,10 @@ impl Converter {
         let len = others.first().map_or(n, |c| c.len);
         let mut shorter = others.split_off(others.iter().take_while(|c| c.len == len).count());
         if hints.is_empty() && len == n {
-            let key: String = reading.iter().collect();
             let words = others.iter().filter(|c| c.words.len() == 1);
             let after_words = words.map(|c| c.score).max();
             let score = after_words.unwrap_or(others.first().map_or(0, |c| c.score));
-            for symbol in self.symbol_candidates(&key) {
+            for symbol in self.symbol_candidates(&hiragana) {
                 if seen.insert((symbol.surface.clone(), n)) {
                     others.push(Candidate { score, ..symbol });
                 }

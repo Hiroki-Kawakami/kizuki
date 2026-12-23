@@ -1362,10 +1362,9 @@ impl Engine {
             .copied()
             .filter(|&p| p > 0 && p < reading.len())
             .collect();
-        let mut candidates = self.converter.convert(&reading, &effective, &self.context);
-        if !is_rest {
-            drop_unconverted(&mut candidates, &reading);
-        }
+        let candidates = self
+            .converter
+            .convert(&reading, &effective, is_rest, &self.context);
         Converting {
             hints,
             is_rest,
@@ -1560,16 +1559,6 @@ impl Engine {
             mode: self.mode,
             error: self.error.take(),
         }
-    }
-}
-
-/// Removes the whole of `reading` as it is, which could have been committed without converting, unless
-/// there is no other word for it.
-fn drop_unconverted(candidates: &mut Vec<Candidate>, reading: &[char]) {
-    let is_unconverted = |c: &Candidate| c.surface.chars().eq(reading.iter().copied());
-    let is_other_word = |c: &Candidate| c.len == reading.len() && !c.symbol && !is_unconverted(c);
-    if candidates.iter().any(is_other_word) {
-        candidates.retain(|c| c.registered || !is_unconverted(c));
     }
 }
 

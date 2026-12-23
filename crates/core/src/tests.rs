@@ -102,7 +102,7 @@ fn dict() -> Arc<Dictionary> {
 fn convert(reading: &str, hints: &[usize]) -> Vec<(String, usize)> {
     let chars: Vec<char> = reading.chars().collect();
     Converter::new(dict())
-        .convert(&chars, hints, &Context::default())
+        .convert(&chars, hints, false, &Context::default())
         .into_iter()
         .map(|c| (c.surface, c.len))
         .collect()
@@ -465,10 +465,10 @@ impl Session {
 }
 
 #[test]
-fn a_single_phrase_is_not_left_in_kana() {
+fn kana_comes_last_unless_phrases_precede_it() {
     let mut s = Session::new();
     s.typ("Ii ");
-    assert_eq!(s.all_candidates(), ["▼良い"]);
+    assert_eq!(s.all_candidates(), ["▼良い", "▼いい"]);
     s.key(Key::Escape).key(Key::Escape).typ(" ");
     assert_eq!(s.preedit(), "▼良い");
     s.key(Key::Escape).typ("\n");
@@ -479,14 +479,9 @@ fn a_single_phrase_is_not_left_in_kana() {
 
     s.typ("Kyouhaii ");
     s.typ("\n");
-    let rest = s.all_candidates();
-    assert!(rest.contains(&"▼いい".into()), "{rest:?}");
+    assert_eq!(s.all_candidates(), ["▼いい", "▼良い"]);
     s.key(Key::Escape).key(Key::Escape).typ(" ");
-    assert!(s.all_candidates().contains(&"▼いい".into()));
-
-    let mut s = Session::new();
-    s.typ("Nu ");
-    assert_eq!(s.all_candidates(), ["▼ぬ"]);
+    assert_eq!(s.preedit(), "▼いい");
 }
 
 #[test]

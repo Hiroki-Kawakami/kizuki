@@ -30,7 +30,7 @@ fn convert(conv: &Converter, input: &str) -> Vec<(String, usize)> {
             reading.push(c);
         }
     }
-    conv.convert(&reading, &hints, &Context::default())
+    conv.convert(&reading, &hints, false, &Context::default())
         .into_iter()
         .map(|c| (c.surface, c.len))
         .collect()
@@ -47,7 +47,7 @@ fn mozc_dictionary() {
     single_words_come_before_compounds(&conv);
     compound_verbs_are_one_phrase(&conv);
     readings_of_written_text(&conv);
-    kana_is_offered_only_among_several_phrases(&conv);
+    kana_comes_after_words_in_kanji(&conv);
 }
 
 fn compound_verbs_are_one_phrase(conv: &Converter) {
@@ -85,31 +85,22 @@ fn readings_of_written_text(conv: &Converter) {
     assert_eq!(conv.reading_of("a\nb"), None);
 }
 
-fn kana_is_offered_only_among_several_phrases(conv: &Converter) {
-    let candidates = |reading: &str| {
-        let dict = conv.user_dictionary().dictionary().clone();
-        let mut engine = Engine::new(dict, Config::default());
-        engine.handle(Key::Char('Q').into());
-        for c in reading.chars() {
-            engine.handle(Key::Char(c).into());
-        }
-        let mut shown = Vec::new();
-        for _ in 0..70 {
-            let out = engine.handle(Key::Space.into());
-            shown.push(out.preedit[0].text.replace('▼', ""));
-        }
-        shown
-    };
-    for (keys, kana) in [
-        ("goji", "ごじ"),
-        ("nihonha", "にほんは"),
-        ("arigatou", "ありがとう"),
+fn kana_comes_after_words_in_kanji(conv: &Converter) {
+    for (reading, first, second) in [
+        ("さいど", "再度", "サイド"),
+        ("いぬ", "犬", "イヌ"),
+        ("にほんは", "日本は", "にほんは"),
+        ("ありがとう", "有り難う", "ありがとう"),
+        ("てすと", "テスト", "テスと"),
+        ("ばなな", "バナナ", "バナな"),
     ] {
-        let shown = candidates(keys);
-        assert!(!shown.iter().any(|s| s == kana), "{shown:?}");
+        let c = convert(conv, reading);
+        let position = |s: &str| c.iter().position(|(c, _)| c == s).unwrap();
+        assert!(position(first) < position(second), "{reading}: {c:?}");
     }
-    let shown = candidates("nihonhaookii");
-    assert!(shown.iter().any(|s| s == "にほんは"), "{shown:?}");
+    let reading: Vec<char> = "さいど".chars().collect();
+    let rest = conv.convert(&reading, &[], true, &Context::default());
+    assert_eq!(rest[0].surface, "サイド");
 }
 
 fn single_words_come_before_compounds(conv: &Converter) {
@@ -129,11 +120,12 @@ fn single_words_come_before_compounds(conv: &Converter) {
 
     let dict = conv.user_dictionary().dictionary().clone();
     let conv = Converter::new(dict);
+    let two = convert(&conv, "に");
     let reading: Vec<char> = "にじ".chars().collect();
     let context = Context::default();
     let mut uses = 0;
     loop {
-        let c = conv.convert(&reading, &[], &context);
+        let c = conv.convert(&reading, &[], false, &context);
         if c[0].surface == "2時" {
             break;
         }
@@ -143,7 +135,7 @@ fn single_words_come_before_compounds(conv: &Converter) {
         assert!(uses < 10);
     }
     assert_eq!(convert(&conv, "にほん")[0].0, "日本");
-    assert_eq!(convert(&conv, "に")[0].0, "に");
+    assert_eq!(convert(&conv, "に"), two);
 }
 
 fn symbols(conv: &Converter) {
@@ -151,7 +143,7 @@ fn symbols(conv: &Converter) {
         ("ほし", "星", "☆"),
         ("ほし", "星", "⭐️"),
         ("やじるし", "矢印", "→"),
-        ("かっこ", "カッコ", "「」"),
+        ("かっこ", "括弧", "「」"),
         ("はーと", "ハート", "❤️"),
     ] {
         let c = convert(conv, reading);
