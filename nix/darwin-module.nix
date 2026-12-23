@@ -2,7 +2,6 @@ self:
 { config, lib, pkgs, ... }:
 let
   cfg = config.programs.kizuki;
-  home = config.users.users.${cfg.user}.home;
 in {
   options.programs.kizuki = {
     enable = lib.mkEnableOption "the Kizuki input method";
@@ -24,11 +23,18 @@ in {
     system.activationScripts.postActivation.text = ''
       kizuki_install() {
         local src=${lib.escapeShellArg "${cfg.package}/Library/Input Methods/Kizuki.app"}
-        local dir=${lib.escapeShellArg "${home}/Library/Input Methods"}
         local user=${lib.escapeShellArg cfg.user}
-        local dst="$dir/Kizuki.app"
-        local new="$dir/.Kizuki.app.new"
-        local uid first=
+        local home dir dst new uid first=
+
+        # users.users.<name>.home is unset unless the configuration declares the user.
+        home=$(/usr/bin/id -P "$user" | /usr/bin/cut -d: -f9)
+        if [ -z "$home" ]; then
+          echo "kizuki: no home directory for user $user" >&2
+          return 1
+        fi
+        dir="$home/Library/Input Methods"
+        dst="$dir/Kizuki.app"
+        new="$dir/.Kizuki.app.new"
 
         if /usr/bin/diff -rq "$src" "$dst" >/dev/null 2>&1; then
           return 0
