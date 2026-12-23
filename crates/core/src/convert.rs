@@ -38,6 +38,8 @@ const MAX_WORD_BEHIND_COMPOUND: i32 = 6000;
 /// For a particle or an auxiliary verb where the user marked the beginning of a word. Those starting in
 /// kanji are exempt, but not the ない that only follows verbs.
 const PARTICLE_COST: i32 = 10000;
+/// For okurigana the user did not mark, where the same reading is also a word without any.
+const OKURIGANA_SCORE: i32 = 3000;
 /// For converting only a part of a reading that is a single word.
 const SPLIT_WORD_SCORE: i32 = 2000;
 const MAX_CANDIDATES: usize = 64;
@@ -93,6 +95,8 @@ pub struct Converter {
     number: Vec<bool>,
     particle: Vec<bool>,
     negation: Vec<bool>,
+    inflected: Vec<bool>,
+    inflecting: Vec<bool>,
     unknown_pos: u16,
     symbol_pos: u16,
 }
@@ -162,6 +166,8 @@ impl Converter {
         let number = pos_starting_with(&["名詞,数"]);
         let particle = pos_starting_with(&["助詞", "助動詞"]);
         let negation = pos_starting_with(&["助動詞,*,*,*,形容詞・イ段"]);
+        let inflected = pos_starting_with(&["動詞", "形容詞"]);
+        let inflecting = pos_starting_with(&["助動詞", "助詞,接続助詞"]);
         let unknown_pos = dict.pos_id("名詞,一般,*,*,*,*,*").unwrap_or(BOS_EOS);
         let symbol_pos = dict.pos_id("記号,一般,*,*,*,*,*").unwrap_or(BOS_EOS);
         Converter {
@@ -173,6 +179,8 @@ impl Converter {
             number,
             particle,
             negation,
+            inflected,
+            inflecting,
             unknown_pos,
         }
     }
@@ -339,6 +347,13 @@ impl Converter {
             if start != Start::Rest && is_kana(&c.surface) {
                 c.score += KANA_SCORE;
             }
+            if start == Start::Marked
+                && hints.is_empty()
+                && let Some(end) = self.okurigana_end(c)
+                && has_kanji_word(&lat, end)
+            {
+                c.score += OKURIGANA_SCORE;
+            }
             if is_word && c.len < n {
                 c.score += SPLIT_WORD_SCORE;
             }
@@ -459,6 +474,24 @@ impl Converter {
                 })
             })
             .collect()
+    }
+
+    /// Where the okurigana of the first word in kanji ends, along with whatever inflects the word further,
+    /// or None if it has none.
+    fn okurigana_end(&self, candidate: &Candidate) -> Option<usize> {
+        let words = &candidate.words;
+        let i = words.iter().position(|w| w.surface.contains(is_kanji))?;
+        let mut last = i;
+        if self.inflected[words[i].lid as usize] {
+            let following = words[i + 1..].iter();
+            last += following
+                .take_while(|w| self.inflected[w.lid as usize] || self.inflecting[w.lid as usize])
+                .count();
+        }
+        let reading: Vec<char> = words[i].reading.chars().collect();
+        let ends_in_kana = kanji_len(&reading, &words[i].surface) < reading.len();
+        let end = words[..=last].iter().map(|w| w.reading.chars().count());
+        (ends_in_kana || last > i).then(|| end.sum())
     }
 
     /// Paths without a phrase boundary in them.
@@ -755,6 +788,18 @@ fn has_kana_after_kanji(surface: &str, kana: char) -> bool {
         .chars()
         .zip(surface.chars().skip(1))
         .any(|(a, b)| !is_hiragana(a) && b == kana)
+}
+
+/// Whether the reading up to `end` is a word written only in kanji.
+fn has_kanji_word(lat: &Lattice, end: usize) -> bool {
+    lat.starting_at[0].iter().any(|&id| {
+        let node = &lat.nodes[id];
+        node.end == end && node.surface.chars().all(is_kanji)
+    })
+}
+
+fn is_kanji(c: char) -> bool {
+    matches!(c, '々' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
 }
 
 fn starts_in_kana(surface: &str) -> bool {
