@@ -45,8 +45,31 @@ fn mozc_dictionary() {
     history(&conv);
     symbols(&conv);
     single_words_come_before_compounds(&conv);
+    compound_verbs_are_one_phrase(&conv);
     readings_of_written_text(&conv);
     kana_is_offered_only_among_several_phrases(&conv);
+}
+
+fn compound_verbs_are_one_phrase(conv: &Converter) {
+    for (reading, surface) in [
+        ("たべはじめる", "食べ始める"),
+        ("つかいつづけている", "使い続けている"),
+        ("よみおわったら", "読み終わったら"),
+        ("べんきょうしはじめる", "勉強し始める"),
+        ("かんがえなおす", "考え直す"),
+        ("とりだす", "取り出す"),
+        ("たべすぎる", "食べすぎる"),
+    ] {
+        let len = reading.chars().count();
+        assert_eq!(convert(conv, reading)[0], (surface.into(), len));
+    }
+    for (reading, surface) in [
+        ("しごとをはじめる", "仕事を"),
+        ("ともだちにあう", "友達に"),
+        ("たべてもらう", "食べて"),
+    ] {
+        assert_eq!(convert(conv, reading)[0].0, surface);
+    }
 }
 
 fn readings_of_written_text(conv: &Converter) {

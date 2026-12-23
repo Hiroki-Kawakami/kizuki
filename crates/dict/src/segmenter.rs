@@ -5,6 +5,10 @@
 
 use crate::Error;
 
+/// Rules that come before the given ones, which split some compound verbs such as 食べ|始める. That does
+/// for converting whole sentences, but only the first phrase is converted here.
+const OWN_RULES: &str = "^動詞,*,*,*,*,連用形 ^動詞,非自立 false\n";
+
 /// Builds the phrase boundary bitset (index `rid * n + lid`) from Mozc `segmenter.def` rules.
 /// The first rule whose patterns match both sides decides; pairs no rule matches are boundaries.
 pub(crate) fn build_boundary(pos: &[String], rules: &str) -> Result<Vec<u64>, Error> {
@@ -12,7 +16,8 @@ pub(crate) fn build_boundary(pos: &[String], rules: &str) -> Result<Vec<u64>, Er
     let mut boundary = vec![0u64; (n * n).div_ceil(64)];
     let mut decided = vec![0u64; boundary.len()];
 
-    for (line_no, line) in rules.lines().enumerate() {
+    let own = OWN_RULES.lines().enumerate();
+    for (line_no, line) in own.chain(rules.lines().enumerate()) {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -132,6 +137,22 @@ mod tests {
         assert!(Pattern::parse("^名詞,(一般|サ変接続)").matches("名詞,サ変接続,*,*,*,*,*"));
         assert!(!Pattern::parse("^名詞,(一般|サ変接続),*").matches("名詞,固有名詞,*,*,*,*,*"));
         assert!(Pattern::parse("連体詞,").matches("連体詞,*,*,*,*,*,*"));
+    }
+
+    #[test]
+    fn compound_verbs_are_not_split() {
+        let pos: Vec<String> = [
+            "動詞,自立,*,*,一段,連用形,*",
+            "動詞,自立,*,*,一段,基本形,*",
+            "動詞,非自立,*,*,一段,基本形,始める",
+        ]
+        .map(str::to_owned)
+        .into();
+        let boundary = build_boundary(&pos, "* * true\n").unwrap();
+        let get = |r: usize, l: usize| boundary[0] & (1 << (r * 3 + l)) != 0;
+        assert!(!get(0, 2));
+        assert!(get(0, 1));
+        assert!(get(1, 2));
     }
 
     #[test]
