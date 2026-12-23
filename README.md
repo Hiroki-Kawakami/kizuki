@@ -39,6 +39,22 @@ macos/install.sh   # installs it to ~/Library/Input Methods, registers and resta
 After the first install, add Kizuki in System Settings > Keyboard > Input Sources, then log out and back in;
 macOS does not launch a newly added input method until the next login. Later installs take effect immediately.
 
+### nix-darwin
+
+The flake provides a nix-darwin module that builds the app and installs it to `~/Library/Input Methods` on activation.
+
+```nix
+{
+  imports = [ inputs.kizuki.darwinModules.default ];
+  programs.kizuki.enable = true;
+  # programs.kizuki.user defaults to system.primaryUser
+}
+```
+
+The build needs Xcode on the machine and a nix `sandbox` setting of `false` or `relaxed`.
+The first activation also enables the input sources; log out and back in, then switch to Kizuki.
+An app installed with `macos/install.sh` is replaced on the next activation.
+
 ## Layout
 
 ```
@@ -48,6 +64,7 @@ crates/
   ffi/     C ABI for the OS integrations
   cli/     command line tool for trying conversions and evaluation
 macos/     macOS input method (InputMethodKit)
+nix/       dictionary sources, packages and the nix-darwin module
 docs/
   design.md
 ```

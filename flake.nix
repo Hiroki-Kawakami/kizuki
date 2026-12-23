@@ -12,7 +12,7 @@
         pkgs = nixpkgs.legacyPackages.${system};
         mozcData = import ./nix/mozc-data.nix { inherit pkgs; };
       in {
-        packages.mozc-data = mozcData;
+        packages = import ./nix/packages.nix { inherit pkgs mozcData; };
 
         devShells.default = pkgs.mkShell {
           packages = [
@@ -26,5 +26,7 @@
           KIZUKI_MOZC_DIR = "${mozcData}";
         };
       }
-    );
+    ) // {
+      darwinModules.default = import ./nix/darwin-module.nix self;
+    };
 }
