@@ -129,6 +129,28 @@ impl Romaji {
         self.pending.pop().is_some()
     }
 
+    /// Takes letters that did not become kana back from the end of `text` if they can still begin some,
+    /// unless a sequence is pending. Returns whether there were any.
+    pub fn resume(&mut self, text: &mut Vec<char>) -> bool {
+        if !self.pending.is_empty() {
+            return false;
+        }
+        let letters = text.iter().rev().take_while(|c| c.is_ascii_lowercase());
+        let first = text.len() - letters.count();
+        for start in first..text.len() {
+            let letters: String = text[start..].iter().collect();
+            let begins_kana = TABLE
+                .iter()
+                .any(|(k, _)| k.len() > letters.len() && k.starts_with(&letters));
+            if begins_kana && lookup(&letters).is_none() {
+                text.truncate(start);
+                self.pending = letters;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn clear(&mut self) {
         self.pending.clear();
     }

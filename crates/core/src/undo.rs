@@ -125,6 +125,23 @@ impl TypedKeys {
         }
     }
 
+    /// Makes the last `count` characters, which are letters, pending romaji again.
+    pub fn resume(&mut self, mut count: usize) {
+        self.pending.clear();
+        while count > 0
+            && let Some((keys, chars)) = self.done.last_mut()
+        {
+            if let Some(key) = keys.pop() {
+                self.pending.insert(0, key);
+            }
+            *chars -= 1;
+            count -= 1;
+            if *chars == 0 {
+                self.done.pop();
+            }
+        }
+    }
+
     pub fn ends_with_space(&self) -> bool {
         self.done
             .last()

@@ -1236,11 +1236,63 @@ fn eisu_twice_turns_kana_back_into_keys() {
 }
 
 #[test]
+fn romaji_goes_on_after_a_wrong_letter_is_erased() {
+    // `<` is Backspace.
+    let typ = |s: &mut Session, keys: &str| {
+        for c in keys.chars() {
+            s.key(if c == '<' {
+                Key::Backspace
+            } else {
+                Key::Char(c)
+            });
+        }
+    };
+    for (keys, preedit, typed) in [
+        ("ks<a", "か", "ka"),
+        ("kst<<a", "か", "ka"),
+        ("kys<a", "きゃ", "kya"),
+        ("ks<<a", "あ", "a"),
+        ("ksa<a", "か", "ka"),
+        ("hellp<o", "へっぉ", "hello"),
+        ("kakk<ta", "かった", "kakta"),
+        ("nk<a", "んあ", "na"),
+        ("3ks<a", "3か", "3ka"),
+        ("Ks<a", "▽か", "Ka"),
+        ("Aks<a", "▽あか", "Aka"),
+        ("AtTeks<a", "▼合ってか", "AtTeka"),
+    ] {
+        let mut s = Session::new();
+        typ(&mut s, keys);
+        assert_eq!(s.preedit(), preedit, "{keys}");
+        s.press_twice(Key::Eisu, "");
+        assert_eq!(s.take(), typed, "{keys}");
+    }
+
+    let mut s = Session::new();
+    typ(&mut s, "ks<");
+    s.key(Key::Enter);
+    assert_eq!(s.take(), "");
+}
+
+#[test]
+fn only_romaji_goes_on_while_registering() {
+    let mut s = Session::new();
+    s.typ("Nu").start_registration();
+    s.typ("ks").key(Key::Backspace).typ("a");
+    assert_eq!(s.preedit(), "[登録:ぬ]か");
+    s.key(Key::Eisu).typ("ks").key(Key::Kana);
+    s.typ("t").key(Key::Backspace).typ("a");
+    assert_eq!(s.preedit(), "[登録:ぬ]かksあ");
+    s.key(Key::Backspace).key(Key::Backspace).typ("a");
+    assert_eq!(s.preedit(), "[登録:ぬ]かkあ");
+}
+
+#[test]
 fn erased_kana_is_not_turned_back() {
     let mut s = Session::new();
     s.typ("hellp").key(Key::Backspace).typ("o ki");
     s.key(Key::Backspace).typ("kya").key(Key::Backspace);
-    assert_eq!(s.preedit(), "へっlお き");
+    assert_eq!(s.preedit(), "へっぉ き");
     s.press_twice(Key::Eisu, "");
     assert_eq!(s.take(), "hello ky");
 

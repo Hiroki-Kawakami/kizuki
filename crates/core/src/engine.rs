@@ -233,7 +233,20 @@ fn is_symbol(c: char) -> bool {
 struct Registration {
     origin: Converting,
     surface: String,
+    /// How many letters at the end of `surface` are romaji that did not become kana.
+    letters: usize,
     choices: Option<Choices>,
+}
+
+impl Registration {
+    fn resume(&mut self, romaji: &mut Romaji) {
+        let mut surface: Vec<char> = self.surface.chars().collect();
+        let mut letters = surface.split_off(surface.len() - self.letters);
+        if romaji.resume(&mut letters) {
+            self.letters = letters.len();
+            self.surface = surface.into_iter().chain(letters).collect();
+        }
+    }
 }
 
 struct Choices {
@@ -395,6 +408,10 @@ impl Engine {
         }
         if typed.is_some() || len > before.len {
             self.typed.complete(pending, len.saturating_sub(before.len));
+        } else if len < before.len && pending > 0 {
+            // `Romaji::resume` took back what is pending now.
+            self.typed.erase((before.len - len).saturating_sub(pending));
+            self.typed.resume(pending);
         } else {
             self.typed.erase(before.len - len);
             self.typed.truncate_pending(pending);
@@ -625,6 +642,9 @@ impl Engine {
         let mut commit = String::new();
         self.switch_mode(mode, &mut commit);
         if let Some(r) = &mut self.registration {
+            if !commit.is_empty() {
+                r.letters = 0;
+            }
             r.surface.push_str(&commit);
             commit.clear();
         }
@@ -637,11 +657,33 @@ impl Engine {
             self.choosing(event, commit);
             return;
         }
+        let is_kana = self.mode == Mode::Kana && matches!(self.state, State::Idle);
         let mut text = String::new();
         let consumed = self.dispatch(event, &mut text);
         let r = self.registration.as_mut().unwrap();
         r.surface.push_str(&text);
-        if consumed || event.modifiers != Modifiers::default() {
+        let has_modifiers = event.modifiers != Modifiers::default();
+        match event.key {
+            Key::Char(c) if is_kana && !has_modifiers && c.is_ascii_lowercase() => {
+                let is_letter = |c: &char| c.is_ascii_lowercase();
+                let added = text.chars().rev().take_while(is_letter).count();
+                if added < text.chars().count() {
+                    r.letters = 0;
+                }
+                r.letters += added;
+            }
+            Key::Backspace if is_kana && !has_modifiers => {
+                if !consumed {
+                    r.surface.pop();
+                    r.letters = r.letters.saturating_sub(1);
+                }
+                r.resume(&mut self.romaji);
+                return;
+            }
+            _ if !text.is_empty() || !consumed => r.letters = 0,
+            _ => {}
+        }
+        if consumed || has_modifiers {
             return;
         }
         match event.key {
@@ -1000,11 +1042,14 @@ impl Engine {
                 self.plain.push_str(&self.romaji.flush());
                 self.commit_plain(commit);
             }
-            Key::Backspace if has_pending => {
-                self.romaji.pop();
-            }
             Key::Backspace => {
-                self.plain.pop();
+                if !self.romaji.pop() {
+                    self.plain.pop();
+                }
+                let mut plain = self.plain.chars().collect();
+                if self.romaji.resume(&mut plain) {
+                    self.plain = plain.into_iter().collect();
+                }
             }
             Key::Escape => {
                 self.romaji.clear();
@@ -1152,6 +1197,7 @@ impl Engine {
                 if !self.romaji.pop() && c.reading.pop().is_none() {
                     return true;
                 }
+                self.romaji.resume(&mut c.reading);
                 let len = c.reading.len();
                 c.hints.retain(|&p| p <= len);
                 c.awaits_okurigana = c.hints.contains(&len);
@@ -1232,11 +1278,14 @@ impl Engine {
                 }
             }
             Key::Backspace => {
-                if self.romaji.pop() {
+                let has_popped = self.romaji.pop();
+                if !has_popped {
+                    c.reading.pop();
+                }
+                if !self.romaji.resume(&mut c.reading) && has_popped {
                     self.state = State::Converting(c);
                     return true;
                 }
-                c.reading.pop();
                 let len = c.reading.len();
                 c.hints.retain(|&p| p <= len);
                 if c.hints.iter().all(|&p| p == len) {
@@ -1282,6 +1331,7 @@ impl Engine {
                 self.registration = Some(Registration {
                     origin: c,
                     surface: String::new(),
+                    letters: 0,
                     choices: None,
                 });
                 return true;
