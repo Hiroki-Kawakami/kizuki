@@ -140,9 +140,9 @@ impl Converter {
             return learned;
         }
 
-        let mut rivals = candidates
-            .iter()
-            .filter(|c| !c.registered && c.len == chosen.len && c.surface != chosen.surface);
+        let mut rivals = candidates.iter().filter(|c| {
+            !c.registered && c.leading_noun == chosen.leading_noun && c.surface != chosen.surface
+        });
         if chosen.symbol
             && let Some(rival) = rivals.clone().find(|c| c.symbol)
         {

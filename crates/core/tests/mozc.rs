@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kizuki_core::{Config, Context, Converter, Dictionary, Engine, Key};
+use kizuki_core::{Config, Context, Converter, Dictionary, Engine, Key, Start};
 use kizuki_dict::{MozcSources, UserWord, WordClass};
 
 fn converter() -> Option<Converter> {
@@ -30,7 +30,7 @@ fn convert(conv: &Converter, input: &str) -> Vec<(String, usize)> {
             reading.push(c);
         }
     }
-    conv.convert(&reading, &hints, false, &Context::default())
+    conv.convert(&reading, &hints, Start::Marked, &Context::default())
         .into_iter()
         .map(|c| (c.surface, c.len))
         .collect()
@@ -46,6 +46,7 @@ fn mozc_dictionary() {
     symbols(&conv);
     single_words_come_before_compounds(&conv);
     compound_verbs_are_one_phrase(&conv);
+    whole_readings_are_not_hidden_by_a_split(&conv);
     readings_of_written_text(&conv);
     kana_comes_after_words_in_kanji(&conv);
 }
@@ -70,6 +71,25 @@ fn compound_verbs_are_one_phrase(conv: &Converter) {
     ] {
         assert_eq!(convert(conv, reading)[0].0, surface);
     }
+}
+
+fn whole_readings_are_not_hidden_by_a_split(conv: &Converter) {
+    for (reading, surface) in [
+        ("はいち", "配置"),
+        ("はいちは", "配置は"),
+        ("はいちはどこ", "配置は"),
+        ("におい", "匂い"),
+        ("だそう", "出そう"),
+        ("おなじもの", "同じもの"),
+        ("ごとき", "如き"),
+        ("まで", "迄"),
+        ("なこう", "泣こう"),
+        ("ながかろ", "長かろ"),
+    ] {
+        assert_eq!(convert(conv, reading)[0].0, surface);
+    }
+    assert!(convert(conv, "はいち").contains(&("は".into(), 1)));
+    assert!(convert(conv, "すこしちがう").iter().any(|c| c.1 == 6));
 }
 
 fn readings_of_written_text(conv: &Converter) {
@@ -99,7 +119,7 @@ fn kana_comes_after_words_in_kanji(conv: &Converter) {
         assert!(position(first) < position(second), "{reading}: {c:?}");
     }
     let reading: Vec<char> = "さいど".chars().collect();
-    let rest = conv.convert(&reading, &[], true, &Context::default());
+    let rest = conv.convert(&reading, &[], Start::Rest, &Context::default());
     assert_eq!(rest[0].surface, "サイド");
 }
 
@@ -125,7 +145,7 @@ fn single_words_come_before_compounds(conv: &Converter) {
     let context = Context::default();
     let mut uses = 0;
     loop {
-        let c = conv.convert(&reading, &[], false, &context);
+        let c = conv.convert(&reading, &[], Start::Marked, &context);
         if c[0].surface == "2時" {
             break;
         }

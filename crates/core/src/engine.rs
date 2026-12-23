@@ -10,7 +10,7 @@ use kizuki_dict::{
     UserWord, WordClass, infer_words,
 };
 
-use crate::convert::{Candidate, Converter};
+use crate::convert::{Candidate, Converter, Start};
 use crate::kana;
 use crate::palette::Palette;
 use crate::ranking::Context;
@@ -178,14 +178,13 @@ struct Composing {
     awaits_okurigana: bool,
     /// The reading is ASCII, taken as typed.
     ascii: bool,
-    /// Left by the conversion of the phrases before it.
-    is_rest: bool,
+    start: Start,
 }
 
 struct Converting {
     reading: Vec<char>,
     ascii: bool,
-    is_rest: bool,
+    start: Start,
     hints: Vec<usize>,
     candidates: Vec<Candidate>,
     selected: usize,
@@ -469,7 +468,8 @@ impl Engine {
 
     fn convert_plain(&mut self) {
         let plain = std::mem::take(&mut self.plain);
-        let converting = self.convert_words(plain.chars().collect(), Vec::new());
+        let reading = plain.chars().collect();
+        let converting = self.convert_words(reading, Vec::new(), Start::Unmarked);
         self.state = State::Converting(converting);
         self.origin = Some(Origin {
             text: String::new(),
@@ -534,7 +534,7 @@ impl Engine {
         let reading = self.converter.reading_of(selected)?;
         self.forget_context();
         self.recent = None;
-        let converting = self.convert_words(reading, Vec::new());
+        let converting = self.convert_words(reading, Vec::new(), Start::Unmarked);
         self.show_again(converting, selected);
         self.origin = Some(Origin {
             text: selected.to_owned(),
@@ -556,7 +556,7 @@ impl Engine {
             let candidates = self.converter.convert_ascii(&ascii, &self.context);
             self.start_converting(reading, candidates, true)
         } else {
-            self.convert_words(reading, recent.hints.clone())
+            self.convert_words(reading, recent.hints.clone(), Start::Marked)
         };
         self.show_again(converting, &format!("{}{plain}", recent.text));
         let text = recent.text.clone();
@@ -571,10 +571,15 @@ impl Engine {
     }
 
     /// Converts all but the symbols at the end.
-    fn convert_words(&mut self, mut reading: Vec<char>, hints: Vec<usize>) -> Converting {
+    fn convert_words(
+        &mut self,
+        mut reading: Vec<char>,
+        hints: Vec<usize>,
+        start: Start,
+    ) -> Converting {
         let len = reading.iter().rposition(|&c| !is_symbol(c));
         let rest = reading.split_off(len.map_or(reading.len(), |i| i + 1));
-        let mut converting = self.convert(reading, hints, false);
+        let mut converting = self.convert(reading, hints, start);
         converting.reading.extend(rest);
         converting.by_okurigana = !converting.hints.is_empty();
         converting
@@ -946,7 +951,8 @@ impl Engine {
                 reading: c.reading.iter().collect(),
                 hints: c.hints.clone(),
                 is_ascii: c.ascii,
-                is_rest: c.is_rest,
+                is_rest: c.start == Start::Rest,
+                is_unmarked: c.start == Start::Unmarked,
                 previous: self.context.word.clone(),
                 previous_pos: self.context.rid,
                 previous_tail: self.context.tail.clone(),
@@ -1180,7 +1186,7 @@ impl Engine {
             Key::Space => {
                 c.reading.extend(self.romaji.flush().chars());
                 if !c.reading.is_empty() {
-                    let converting = self.convert(c.reading, c.hints, c.is_rest);
+                    let converting = self.convert(c.reading, c.hints, c.start);
                     self.state = State::Converting(converting);
                     return true;
                 }
@@ -1230,7 +1236,7 @@ impl Engine {
         let has_okurigana = c.hints.iter().max().is_some_and(|&p| c.reading.len() > p);
         // A pending sequence means that the kana so far is only っ or ん.
         self.state = if c.awaits_okurigana && has_okurigana && self.romaji.pending().is_empty() {
-            State::Converting(self.convert_growing(c.reading, c.hints, c.is_rest))
+            State::Converting(self.convert_growing(c.reading, c.hints, c.start))
         } else {
             State::Composing(c)
         };
@@ -1241,13 +1247,13 @@ impl Engine {
         &mut self,
         reading: Vec<char>,
         hints: Vec<usize>,
-        is_rest: bool,
+        start: Start,
     ) -> Converting {
         Converting {
             by_okurigana: true,
             growing: true,
             list_open: false,
-            ..self.convert(reading, hints, is_rest)
+            ..self.convert(reading, hints, start)
         }
     }
 
@@ -1258,7 +1264,7 @@ impl Engine {
                 let kana = self.push_hinted(ch, c.reading.len(), &mut c.hints);
                 if !kana.is_empty() {
                     c.reading.extend(kana.chars());
-                    c = self.convert_growing(c.reading, c.hints, c.is_rest);
+                    c = self.convert_growing(c.reading, c.hints, c.start);
                 }
             }
             Key::Char(ch)
@@ -1274,7 +1280,7 @@ impl Engine {
                         c.growing = false;
                         return self.converting(c, Key::Enter, commit);
                     }
-                    c = self.convert_growing(c.reading, c.hints, c.is_rest);
+                    c = self.convert_growing(c.reading, c.hints, c.start);
                 }
             }
             Key::Backspace => {
@@ -1293,18 +1299,18 @@ impl Engine {
                         reading: c.reading,
                         hints: c.hints,
                         ascii: false,
-                        is_rest: c.is_rest,
+                        start: c.start,
                         awaits_okurigana: true,
                     });
                     return true;
                 }
-                c = self.convert_growing(c.reading, c.hints, c.is_rest);
+                c = self.convert_growing(c.reading, c.hints, c.start);
             }
             Key::Space | Key::Down | Key::Up | Key::Tab | Key::Escape => {
                 let kana = self.romaji.flush();
                 if !kana.is_empty() {
                     c.reading.extend(kana.chars());
-                    c = self.convert_growing(c.reading, c.hints, c.is_rest);
+                    c = self.convert_growing(c.reading, c.hints, c.start);
                 }
                 c.growing = false;
                 return self.converting(c, key, commit);
@@ -1382,7 +1388,7 @@ impl Engine {
                     reading: c.reading,
                     hints: c.hints,
                     ascii: c.ascii,
-                    is_rest: c.is_rest,
+                    start: c.start,
                     awaits_okurigana: false,
                 });
                 return true;
@@ -1405,7 +1411,7 @@ impl Engine {
         }
     }
 
-    fn convert(&mut self, reading: Vec<char>, hints: Vec<usize>, is_rest: bool) -> Converting {
+    fn convert(&mut self, reading: Vec<char>, hints: Vec<usize>, start: Start) -> Converting {
         self.refresh_user_data();
         let effective: Vec<usize> = hints
             .iter()
@@ -1414,10 +1420,10 @@ impl Engine {
             .collect();
         let candidates = self
             .converter
-            .convert(&reading, &effective, is_rest, &self.context);
+            .convert(&reading, &effective, start, &self.context);
         Converting {
             hints,
-            is_rest,
+            start,
             ..self.start_converting(reading, candidates, false)
         }
     }
@@ -1431,7 +1437,7 @@ impl Engine {
         Converting {
             reading,
             ascii,
-            is_rest: false,
+            start: Start::Marked,
             hints: Vec::new(),
             candidates,
             selected: 0,
@@ -1463,7 +1469,7 @@ impl Engine {
                     .map(|&p| p - len)
                     .collect(),
                 ascii: false,
-                is_rest: true,
+                start: Start::Rest,
                 awaits_okurigana: false,
             });
         }
@@ -1483,9 +1489,9 @@ impl Engine {
         let tail = c.reading.split_off(len.map_or(0, |i| i + 1));
         let has_okurigana = c.hints.iter().max().is_some_and(|&p| c.reading.len() > p);
         let mut converting = if has_okurigana {
-            self.convert_growing(c.reading, c.hints, c.is_rest)
+            self.convert_growing(c.reading, c.hints, c.start)
         } else {
-            self.convert(c.reading, c.hints, c.is_rest)
+            self.convert(c.reading, c.hints, c.start)
         };
         converting.growing &= tail.is_empty();
         converting.reading.extend(tail);

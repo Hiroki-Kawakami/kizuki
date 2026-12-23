@@ -15,7 +15,7 @@ mod undo;
 #[cfg(test)]
 mod tests;
 
-pub use convert::{Candidate, Converter, Word};
+pub use convert::{Candidate, Converter, Start, Word};
 pub use engine::{
     CandidateList, Config, Engine, Key, KeyEvent, Mode, Modifiers, Output, PreeditSegment,
     SegmentKind,

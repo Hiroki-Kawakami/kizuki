@@ -65,6 +65,8 @@ const WORDS: &str = "\
 づけ\t1\t1\t3000\t付
 おく\t1\t1\t3000\t奥
 おくる\t12\t12\t3000\t贈る
+はき\t1\t1\t8000\t破棄
+いいき\t1\t1\t7000\t良い気
 ";
 
 const SYMBOLS: &str = "\
@@ -102,7 +104,7 @@ fn dict() -> Arc<Dictionary> {
 fn convert(reading: &str, hints: &[usize]) -> Vec<(String, usize)> {
     let chars: Vec<char> = reading.chars().collect();
     Converter::new(dict())
-        .convert(&chars, hints, false, &Context::default())
+        .convert(&chars, hints, Start::Marked, &Context::default())
         .into_iter()
         .map(|c| (c.surface, c.len))
         .collect()
@@ -115,8 +117,48 @@ fn surfaces(cands: &[(String, usize)]) -> Vec<&str> {
 #[test]
 fn okurigana_is_inferred_from_inflected_entries() {
     let c = convert("あって", &[]);
-    assert_eq!(surfaces(&c)[..2], ["合って", "会って"]);
-    assert!(c.iter().all(|(_, len)| *len == 3));
+    assert_eq!(c[..2], [("合って".into(), 3), ("会って".into(), 3)]);
+}
+
+#[test]
+fn a_reading_that_can_be_split_is_also_offered_whole() {
+    let c = convert("いいき", &[]);
+    assert_eq!(c[0], ("いい".into(), 2));
+    assert_eq!(c[1], ("良い".into(), 2));
+    assert_eq!(c[2], ("良い気".into(), 3));
+}
+
+#[test]
+fn okurigana_settles_where_the_phrase_ends() {
+    let c = convert("あって", &[1]);
+    assert!(c.iter().all(|(_, len)| *len == 3), "{c:?}");
+}
+
+#[test]
+fn particles_come_first_only_where_no_word_was_marked() {
+    let reading: Vec<char> = "はき".chars().collect();
+    let converter = Converter::new(dict());
+    for (start, first) in [
+        (Start::Marked, "破棄"),
+        (Start::Unmarked, "は"),
+        (Start::Rest, "は"),
+    ] {
+        let c = converter.convert(&reading, &[], start, &Context::default());
+        assert_eq!(c[0].surface, first, "{start:?}");
+    }
+}
+
+#[test]
+fn a_longer_word_overtakes_a_shorter_one_by_use() {
+    let mut s = Session::new();
+    for _ in 0..2 {
+        s.typ("Iiki ");
+        assert_eq!(s.preedit(), "▼いい▽き");
+        s.typ("  \n");
+        assert_eq!(s.take(), "良い気");
+    }
+    s.typ("Iiki ");
+    assert_eq!(s.preedit(), "▼良い気");
 }
 
 #[test]

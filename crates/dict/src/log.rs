@@ -59,6 +59,7 @@ pub struct Conversion {
     pub hints: Vec<usize>,
     pub is_ascii: bool,
     pub is_rest: bool,
+    pub is_unmarked: bool,
     /// The word before, its part of speech, and the kana between.
     pub previous: Option<HistoryWord>,
     pub previous_pos: u16,
@@ -213,6 +214,7 @@ fn to_json(record: &Record, time: u64) -> String {
             json.hints(&c.hints);
             json.flag("ascii", c.is_ascii);
             json.flag("rest", c.is_rest);
+            json.flag("unmarked", c.is_unmarked);
             if let Some(word) = &c.previous {
                 json.string("previous_reading", &word.reading);
                 json.string("previous", &word.surface);
@@ -413,6 +415,7 @@ mod tests {
             hints: vec![1],
             is_ascii: false,
             is_rest: true,
+            is_unmarked: false,
             previous: Some(HistoryWord {
                 reading: "こたえ".into(),
                 surface: "答え".into(),

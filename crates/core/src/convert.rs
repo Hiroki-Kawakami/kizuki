@@ -35,6 +35,11 @@ const NUMBER_COMPOUND_SCORE: i32 = 10000;
 const KANA_SCORE: i32 = 3000;
 /// Words worse than a compound by more than this are not listed next to it.
 const MAX_WORD_BEHIND_COMPOUND: i32 = 6000;
+/// For a particle or an auxiliary verb where the user marked the beginning of a word. Those starting in
+/// kanji are exempt, but not the ない that only follows verbs.
+const PARTICLE_COST: i32 = 10000;
+/// For converting only a part of a reading that is a single word.
+const SPLIT_WORD_SCORE: i32 = 2000;
 const MAX_CANDIDATES: usize = 64;
 const MAX_POPS: usize = 20000;
 pub(crate) const BOS_EOS: u16 = 0;
@@ -44,6 +49,7 @@ pub struct Candidate {
     pub surface: String,
     /// Number of reading characters this candidate covers, counted from the start.
     pub len: usize,
+    /// Includes the best conversion of the reading after it, except when it is a leading noun.
     pub cost: i32,
     pub words: Vec<Word>,
     /// Orders candidates before what the user chose earlier is considered; lower is better.
@@ -54,6 +60,20 @@ pub struct Candidate {
     pub(crate) symbol: bool,
     /// Consists of several nouns in a row.
     pub(crate) compound: bool,
+    /// Covers only the first of several nouns in a row. Not ranked against the others.
+    pub(crate) leading_noun: bool,
+}
+
+/// How the reading to convert began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Start {
+    /// The user marked it as the beginning of a word.
+    #[default]
+    Marked,
+    /// Typed or selected without marking, so that it may begin with a particle.
+    Unmarked,
+    /// Left by the conversion of the phrases before it, so that it may well be kana.
+    Rest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +91,8 @@ pub struct Converter {
     history: Arc<History>,
     noun: Vec<bool>,
     number: Vec<bool>,
+    particle: Vec<bool>,
+    negation: Vec<bool>,
     unknown_pos: u16,
     symbol_pos: u16,
 }
@@ -138,6 +160,8 @@ impl Converter {
         };
         let noun = pos_starting_with(&["名詞"]);
         let number = pos_starting_with(&["名詞,数"]);
+        let particle = pos_starting_with(&["助詞", "助動詞"]);
+        let negation = pos_starting_with(&["助動詞,*,*,*,形容詞・イ段"]);
         let unknown_pos = dict.pos_id("名詞,一般,*,*,*,*,*").unwrap_or(BOS_EOS);
         let symbol_pos = dict.pos_id("記号,一般,*,*,*,*,*").unwrap_or(BOS_EOS);
         Converter {
@@ -147,6 +171,8 @@ impl Converter {
             history,
             noun,
             number,
+            particle,
+            negation,
             unknown_pos,
         }
     }
@@ -163,18 +189,16 @@ impl Converter {
         &self.history
     }
 
-    /// Candidates for the first phrase of `reading`, best first. When the phrase is a run of nouns, the
-    /// first candidates convert the whole run, together or as a single word, and the rest cover its
-    /// leading noun.
+    /// Candidates for the first phrase of `reading`, best first, wherever that phrase may end. When it is a
+    /// run of nouns, those for its leading noun come last.
     /// User words read exactly as `reading` in their dictionary form come before everything else.
     /// Each position in `hints` is where okurigana begins, less than the length of `reading`. Candidates
     /// with only kana after it come first, and among them kanji ending right there is preferred.
-    /// `is_rest` tells that the phrases before `reading` were converted, so that it may well be kana.
     pub fn convert(
         &self,
         reading: &[char],
         hints: &[usize],
-        is_rest: bool,
+        start: Start,
         context: &Context,
     ) -> Vec<Candidate> {
         let n = reading.len();
@@ -183,13 +207,26 @@ impl Converter {
         }
         let left_rid = self.left_rid(context);
         let user = self.user.index();
-        let lat = self.build_lattice(reading, hints, &user);
+        let mut lat = self.build_lattice(reading, hints, &user);
+        if start == Start::Marked {
+            for &id in &lat.starting_at[0] {
+                let node = &mut lat.nodes[id];
+                let pos = node.lid as usize;
+                if self.negation[pos] || (self.particle[pos] && starts_in_kana(&node.surface)) {
+                    node.cost += PARTICLE_COST;
+                }
+            }
+        }
         let mut candidates = self.exact_user_words(&lat, reading, &user);
         let mut seen: HashSet<(String, usize)> = HashSet::new();
         candidates.retain(|c| seen.insert((c.surface.clone(), c.len)));
         let registered = candidates.len();
-        let best = self.paths(&lat, left_rid, n, BOS_EOS, |_, _| true).next();
-        let Some((best, _)) = best else {
+        let after_all = |id: usize| {
+            let node = &lat.nodes[id];
+            (node.end == n).then(|| self.dict.connection_cost(node.rid, BOS_EOS))
+        };
+        let best = self.paths(&lat, left_rid, after_all, |_, _| true).next();
+        let Some((best, best_cost)) = best else {
             let surface: String = reading.iter().collect();
             if seen.insert((surface.clone(), n)) {
                 candidates.push(Candidate {
@@ -201,6 +238,7 @@ impl Converter {
                     registered: false,
                     symbol: false,
                     compound: false,
+                    leading_noun: false,
                 });
             }
             return candidates;
@@ -213,14 +251,23 @@ impl Converter {
         let junction =
             (0..phrase_last).find(|&i| self.dict.is_boundary(node(i).rid, node(i + 1).lid));
 
+        // Kana after okurigana is committed as it is, so that ending a phrase earlier changes nothing.
+        let may_end_anywhere = hints.is_empty();
+        let phrase_end = node(phrase_last).end;
+        let after_phrase = self.costs_after_phrase(&lat);
+        let phrases = self.phrases(&lat, left_rid, |id| {
+            after_phrase[id].filter(|_| may_end_anywhere || lat.nodes[id].end == phrase_end)
+        });
+        let mut add = |c: Candidate| {
+            if seen.insert((c.surface.clone(), c.len)) {
+                candidates.push(c);
+            }
+            candidates.len()
+        };
         match junction {
             Some(i) => {
                 let compound = &best[..=phrase_last];
-                let right_lid = best
-                    .get(phrase_last + 1)
-                    .map_or(BOS_EOS, |&b| lat.nodes[b].lid);
-                let cost = self.path_cost(&lat, compound, left_rid, right_lid);
-                let mut c = self.candidate(&lat, reading, compound, cost);
+                let mut c = self.candidate(&lat, reading, compound, best_cost);
                 c.compound = true;
                 c.score += if compound
                     .iter()
@@ -230,80 +277,95 @@ impl Converter {
                 } else {
                     COMPOUND_SCORE
                 };
-                if seen.insert((c.surface.clone(), c.len)) {
-                    candidates.push(c);
-                }
-                let end = node(phrase_last).end;
+                add(c);
                 let nodes = compound.iter().map(|&id| &lat.nodes[id]);
                 let nouns_end = nodes
                     .rev()
                     .find(|node| self.noun[node.lid as usize])
                     .map(|node| node.end);
-                let strict = |a: &Node, b: &Node| !self.dict.is_boundary(a.rid, b.lid);
-                let words = self
-                    .paths(&lat, left_rid, end, right_lid, strict)
-                    .take_while(|(_, c)| *c <= cost + MAX_WORD_BEHIND_COMPOUND)
-                    .filter(|(path, _)| Some(lat.nodes[path[0]].end) == nouns_end);
-                for (path, cost) in words {
-                    let c = self.candidate(&lat, reading, &path, cost);
-                    if seen.insert((c.surface.clone(), c.len)) {
-                        candidates.push(c);
+                let phrases = phrases
+                    .take_while(|(_, cost)| *cost <= best_cost + MAX_WORD_BEHIND_COMPOUND)
+                    .filter(|(path, _)| {
+                        let last = path[path.len() - 1];
+                        lat.nodes[last].end != phrase_end
+                            || Some(lat.nodes[path[0]].end) == nouns_end
+                    });
+                for (path, cost) in phrases {
+                    if add(self.candidate(&lat, reading, &path, cost)) >= MAX_CANDIDATES / 2 {
+                        break;
                     }
                 }
-                self.collect(
-                    &lat,
-                    reading,
-                    left_rid,
-                    node(i).end,
-                    node(i + 1).lid,
-                    &mut seen,
-                    &mut candidates,
-                );
+                let (noun_end, next_lid) = (node(i).end, node(i + 1).lid);
+                let after_noun = |id: usize| {
+                    let node = &lat.nodes[id];
+                    (node.end == noun_end).then(|| self.dict.connection_cost(node.rid, next_lid))
+                };
+                for (path, cost) in self.phrases(&lat, left_rid, after_noun) {
+                    let c = Candidate {
+                        leading_noun: true,
+                        ..self.candidate(&lat, reading, &path, cost)
+                    };
+                    if add(c) >= MAX_CANDIDATES {
+                        break;
+                    }
+                }
             }
             None => {
-                let right_lid = best
-                    .get(phrase_last + 1)
-                    .map_or(BOS_EOS, |&b| lat.nodes[b].lid);
-                self.collect(
-                    &lat,
-                    reading,
-                    left_rid,
-                    node(phrase_last).end,
-                    right_lid,
-                    &mut seen,
-                    &mut candidates,
-                );
+                for (path, cost) in phrases {
+                    if add(self.candidate(&lat, reading, &path, cost)) >= MAX_CANDIDATES {
+                        break;
+                    }
+                }
+            }
+        }
+        if may_end_anywhere
+            && !candidates.iter().any(|c| c.len == n)
+            && let Some((path, cost)) = self.phrases(&lat, left_rid, after_all).next()
+        {
+            let c = self.candidate(&lat, reading, &path, cost);
+            if seen.insert((c.surface.clone(), c.len)) {
+                candidates.push(c);
             }
         }
         let mut others = candidates.split_off(registered);
         let hiragana: String = reading.iter().collect();
         let katakana = kana::to_katakana(&hiragana);
+        let is_kana = |surface: &str| surface == hiragana || surface == katakana;
+        let is_word = lat.starting_at[0].iter().any(|&id| {
+            let node = &lat.nodes[id];
+            node.end == n && !is_kana(&node.surface)
+        });
         for c in others.iter_mut() {
-            if !is_rest && (c.surface == hiragana || c.surface == katakana) {
+            if start != Start::Rest && is_kana(&c.surface) {
                 c.score += KANA_SCORE;
+            }
+            if is_word && c.len < n {
+                c.score += SPLIT_WORD_SCORE;
             }
             if has_kanji_after_hint(c, hints) {
                 c.score += KANJI_AFTER_HINT_SCORE;
             }
         }
-        others.sort_by_key(|c| has_kanji_after_hint(c, hints));
-        // Conversions of a whole run of nouns are not ranked against its leading noun.
-        let len = others.first().map_or(n, |c| c.len);
-        let mut shorter = others.split_off(others.iter().take_while(|c| c.len == len).count());
-        if hints.is_empty() && len == n {
-            let words = others.iter().filter(|c| c.words.len() == 1);
+        // A run of nouns would otherwise lose its first place whenever its leading noun is used often.
+        let (mut leading_nouns, mut others): (Vec<_>, Vec<_>) =
+            others.into_iter().partition(|c| c.leading_noun);
+        if hints.is_empty() {
+            let whole = others.iter().filter(|c| c.len == n);
+            let words = whole.clone().filter(|c| c.words.len() == 1);
             let after_words = words.map(|c| c.score).max();
-            let score = after_words.unwrap_or(others.first().map_or(0, |c| c.score));
+            let score = after_words.or_else(|| whole.map(|c| c.score).min());
             for symbol in self.symbol_candidates(&hiragana) {
-                if seen.insert((symbol.surface.clone(), n)) {
+                if let Some(score) = score
+                    && seen.insert((symbol.surface.clone(), n))
+                {
                     others.push(Candidate { score, ..symbol });
                 }
             }
         }
         self.rank(&mut others, context);
-        self.rank(&mut shorter, context);
+        self.rank(&mut leading_nouns, context);
         candidates.append(&mut others);
-        candidates.append(&mut shorter);
+        candidates.append(&mut leading_nouns);
         candidates
     }
 
@@ -324,6 +386,7 @@ impl Converter {
             registered: false,
             symbol: false,
             compound: false,
+            leading_noun: false,
         };
         let user = self.user.index();
         let mut candidates: Vec<Candidate> = user
@@ -369,6 +432,7 @@ impl Converter {
             registered: false,
             symbol: true,
             compound: false,
+            leading_noun: false,
         })
     }
 
@@ -397,27 +461,16 @@ impl Converter {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn collect(
-        &self,
-        lat: &Lattice,
-        reading: &[char],
+    /// Paths without a phrase boundary in them.
+    fn phrases<'a>(
+        &'a self,
+        lat: &'a Lattice,
         left_rid: u16,
-        end: usize,
-        right_lid: u16,
-        seen: &mut HashSet<(String, usize)>,
-        out: &mut Vec<Candidate>,
-    ) {
-        let strict = |a: &Node, b: &Node| !self.dict.is_boundary(a.rid, b.lid);
-        for (path, cost) in self.paths(lat, left_rid, end, right_lid, strict) {
-            let c = self.candidate(lat, reading, &path, cost);
-            if seen.insert((c.surface.clone(), c.len)) {
-                out.push(c);
-                if out.len() >= MAX_CANDIDATES {
-                    break;
-                }
-            }
-        }
+        after: impl Fn(usize) -> Option<i32>,
+    ) -> impl Iterator<Item = (Vec<usize>, i32)> + 'a {
+        self.paths(lat, left_rid, after, |a, b| {
+            !self.dict.is_boundary(a.rid, b.lid)
+        })
     }
 
     fn is_hard_boundary(&self, a: &Node, b: &Node) -> bool {
@@ -498,21 +551,50 @@ impl Converter {
         lat
     }
 
+    /// For each node, the cost of everything after a phrase that ends with it, or None if none can.
+    fn costs_after_phrase(&self, lat: &Lattice) -> Vec<Option<i32>> {
+        let end = lat.ending_at.len() - 1;
+        let mut after_word: Vec<Option<i32>> = vec![None; lat.nodes.len()];
+        let mut after_phrase = after_word.clone();
+        for &id in &lat.ending_at[end] {
+            let cost = self.dict.connection_cost(lat.nodes[id].rid, BOS_EOS);
+            after_word[id] = Some(cost);
+            after_phrase[id] = Some(cost);
+        }
+        for pos in (1..end).rev() {
+            for &id in &lat.ending_at[pos] {
+                let node = &lat.nodes[id];
+                for &next_id in &lat.starting_at[pos] {
+                    let next = &lat.nodes[next_id];
+                    let Some(after_next) = after_word[next_id] else {
+                        continue;
+                    };
+                    let cost =
+                        self.dict.connection_cost(node.rid, next.lid) + next.cost + after_next;
+                    let lower = |old: Option<i32>| Some(old.map_or(cost, |old| old.min(cost)));
+                    after_word[id] = lower(after_word[id]);
+                    if self.is_hard_boundary(node, next) {
+                        after_phrase[id] = lower(after_phrase[id]);
+                    }
+                }
+            }
+        }
+        after_phrase
+    }
+
+    /// Paths from the start in order of cost. `after` is what ending with a node costs, None where a path
+    /// must not end.
     fn paths<'a>(
         &'a self,
         lat: &'a Lattice,
         left_rid: u16,
-        end: usize,
-        right_lid: u16,
+        after: impl Fn(usize) -> Option<i32>,
         edge_ok: impl Fn(&Node, &Node) -> bool + 'a,
     ) -> impl Iterator<Item = (Vec<usize>, i32)> + 'a {
         let mut forward = vec![i32::MAX; lat.nodes.len()];
-        for pos in 0..end {
-            for &id in &lat.starting_at[pos] {
+        for (pos, ids) in lat.starting_at.iter().enumerate() {
+            for &id in ids {
                 let node = &lat.nodes[id];
-                if node.end > end {
-                    continue;
-                }
                 let best_prev = if pos == 0 {
                     Some(self.dict.connection_cost(left_rid, node.lid))
                 } else {
@@ -531,11 +613,12 @@ impl Converter {
         }
 
         let mut heap: BinaryHeap<Reverse<State>> = BinaryHeap::new();
-        for &id in &lat.ending_at[end] {
-            if forward[id] != i32::MAX {
-                let g = self.dict.connection_cost(lat.nodes[id].rid, right_lid);
+        for (id, &cost) in forward.iter().enumerate() {
+            if cost != i32::MAX
+                && let Some(g) = after(id)
+            {
                 heap.push(Reverse(State {
-                    priority: forward[id] + g,
+                    priority: cost + g,
                     g,
                     node: id,
                     next: None,
@@ -619,6 +702,7 @@ impl Converter {
             registered: false,
             symbol: false,
             compound: false,
+            leading_noun: false,
         }
     }
 }
@@ -671,6 +755,11 @@ fn has_kana_after_kanji(surface: &str, kana: char) -> bool {
         .chars()
         .zip(surface.chars().skip(1))
         .any(|(a, b)| !is_hiragana(a) && b == kana)
+}
+
+fn starts_in_kana(surface: &str) -> bool {
+    let first = surface.chars().next().map(kana::to_hiragana);
+    first.is_some_and(|c| ('ぁ'..='ゖ').contains(&c))
 }
 
 fn is_kana_as_read(reading: &[char], node: &Node) -> bool {

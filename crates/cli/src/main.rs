@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use kizuki_core::{Config, Context, Converter, Dictionary, Engine, Key, Output};
+use kizuki_core::{Config, Context, Converter, Dictionary, Engine, Key, Output, Start};
 use kizuki_dict::MozcSources;
 
 const USAGE: &str = "\
@@ -74,7 +74,7 @@ fn convert(dict: Arc<Dictionary>) -> Result<()> {
             }
         }
         let start = Instant::now();
-        let candidates = converter.convert(&reading, &hints, false, &Context::default());
+        let candidates = converter.convert(&reading, &hints, Start::Marked, &Context::default());
         println!("{} candidates in {:.1?}", candidates.len(), start.elapsed());
         for (i, c) in candidates.iter().enumerate() {
             let words: Vec<String> = c
