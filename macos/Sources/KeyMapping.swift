@@ -28,7 +28,10 @@ extension KizukiKeyEvent {
         case kVK_JIS_Eisu: key = KizukiKey(KIZUKI_KEY_EISU)
         default:
             // In events delivered to an input method, `charactersIgnoringModifiers` ignores Shift too.
-            if let scalar = event.characters?.unicodeScalars.first, scalar.isPrintable {
+            // With Control, `characters` is a control character.
+            let characters =
+                flags.contains(.control) ? event.charactersIgnoringModifiers : event.characters
+            if let scalar = characters?.unicodeScalars.first, scalar.isPrintable {
                 key = KizukiKey(KIZUKI_KEY_CHAR)
                 character = scalar.withLetterCase(shifted: flags.contains(.shift)).value
             } else {

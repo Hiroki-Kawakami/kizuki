@@ -20,6 +20,8 @@ const MARGIN: i32 = 200;
 const PAIR_BOOST: i32 = 3000;
 /// Kana typed since the last word, beyond which the next word is not considered to follow it.
 const MAX_TAIL: usize = 10;
+/// Uses of a symbol under any reading are also counted under this one.
+const SYMBOL_READING: &str = "";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Context {
@@ -32,7 +34,7 @@ pub struct Context {
 impl Context {
     pub fn push_kana(&mut self, text: &str) {
         self.tail.push_str(text);
-        if self.tail.contains(['。', '.', '!', '?']) || self.tail.chars().count() > MAX_TAIL {
+        if self.tail.contains(['。', '.', '！', '？']) || self.tail.chars().count() > MAX_TAIL {
             *self = Context::default();
         }
     }
@@ -51,13 +53,24 @@ impl Converter {
     }
 
     pub(crate) fn rank(&self, candidates: &mut [Candidate], context: &Context) {
-        candidates.sort_by_cached_key(|c| self.ranked_score(c, context.word.as_ref()));
+        candidates.sort_by_cached_key(|c| {
+            let score = self.ranked_score(c, context.word.as_ref());
+            (score, c.symbol, -self.symbol_boost(c))
+        });
+    }
+
+    /// Orders symbols among themselves.
+    fn symbol_boost(&self, candidate: &Candidate) -> i32 {
+        if !candidate.symbol {
+            return 0;
+        }
+        self.history().boost(&symbol_use(&candidate.surface), None)
     }
 
     pub fn context_after(&self, chosen: &Candidate) -> Context {
         Context {
             rid: chosen.words.last().map_or(BOS_EOS, |w| w.rid),
-            word: self.content_words(chosen).pop(),
+            word: self.content_words(chosen).pop().filter(|_| !chosen.symbol),
             tail: String::new(),
         }
     }
@@ -70,20 +83,50 @@ impl Converter {
         let Some(first) = words.first() else {
             return;
         };
-        let previous = context.word.as_ref();
+        let previous = context.word.as_ref().filter(|_| !chosen.symbol);
         for word in &words {
             history.add_use(word, None);
         }
         if previous.is_some() {
             history.add_use(first, previous);
         }
-
-        let rival = candidates
-            .iter()
-            .find(|c| !c.registered && c.len == chosen.len && c.surface != chosen.surface);
-        let (Some(rival), false) = (rival, chosen.registered) else {
+        if chosen.symbol {
+            self.learn_symbol(&chosen.surface);
+        }
+        if chosen.registered {
             return;
-        };
+        }
+
+        let mut rivals = candidates
+            .iter()
+            .filter(|c| !c.registered && c.len == chosen.len && c.surface != chosen.surface);
+        if chosen.symbol
+            && let Some(rival) = rivals.clone().find(|c| c.symbol)
+        {
+            let weight = |c: &Candidate| history.weight(&symbol_use(&c.surface), None);
+            let behind = self.symbol_boost(rival) - self.symbol_boost(chosen);
+            if behind >= 0 && weight(chosen) - weight(rival) >= LEAD {
+                let boost = self.symbol_boost(rival) + 1;
+                history.set_boost(&symbol_use(&chosen.surface), None, boost);
+            }
+        }
+        if let Some(rival) = rivals.next() {
+            self.overtake(chosen, rival, previous);
+        }
+    }
+
+    pub fn learn_symbol(&self, surface: &str) {
+        self.history().add_use(&symbol_use(surface), None);
+    }
+
+    pub fn recent_symbols(&self) -> Vec<String> {
+        self.history().recent(SYMBOL_READING)
+    }
+
+    /// Moves `chosen` above `rival` if it was used enough more often.
+    fn overtake(&self, chosen: &Candidate, rival: &Candidate, previous: Option<&HistoryWord>) {
+        let history = self.history();
+        let words = self.content_words(chosen);
         let rival_words = self.content_words(rival);
         let Some(word) = words.iter().find(|w| !rival_words.contains(w)) else {
             return;
@@ -95,7 +138,9 @@ impl Converter {
         let behind =
             |previous| self.ranked_score(chosen, previous) - self.ranked_score(rival, previous);
 
-        if previous.is_some() && word == first && lead(previous) >= required_lead(behind(previous))
+        if previous.is_some()
+            && words.first() == Some(word)
+            && lead(previous) >= required_lead(behind(previous))
         {
             let old = history.boost(word, previous);
             let mut boost = old.max(PAIR_BOOST);
@@ -106,7 +151,12 @@ impl Converter {
             history.set_boost(word, previous, boost);
         }
         let behind = behind(None);
-        if behind >= 0 && lead(None) >= required_lead(behind) {
+        let required = match (chosen.symbol, rival.symbol) {
+            (true, true) if behind == 0 => return,
+            (true, false) => LEAD + f64::from(MAX_EXTRA_LEAD),
+            _ => required_lead(behind),
+        };
+        if behind >= 0 && lead(None) >= required {
             history.set_boost(word, None, history.boost(word, None) + behind + MARGIN);
         }
     }
@@ -123,7 +173,29 @@ impl Converter {
 
     fn content_words(&self, candidate: &Candidate) -> Vec<HistoryWord> {
         let words = candidate.words.iter();
-        words.filter_map(|w| self.content_word(w)).collect()
+        if candidate.symbol {
+            return words
+                .map(|w| HistoryWord {
+                    reading: w.reading.clone(),
+                    surface: w.surface.clone(),
+                })
+                .collect();
+        }
+        // First, so that a compound moves up by itself and not by the words in it.
+        let compound = candidate.compound.then(|| self.compound_word(candidate));
+        let words = words.filter_map(|w| self.content_word(w));
+        compound.into_iter().chain(words).collect()
+    }
+
+    /// The nouns of a compound as one word, without the particles after them.
+    fn compound_word(&self, candidate: &Candidate) -> HistoryWord {
+        let is_noun = |w: &Word| self.dictionary().pos_feature(w.lid).starts_with("名詞");
+        let count = candidate.words.iter().rposition(is_noun);
+        let nouns = &candidate.words[..count.map_or(0, |i| i + 1)];
+        HistoryWord {
+            reading: nouns.iter().map(|w| w.reading.as_str()).collect(),
+            surface: nouns.iter().map(|w| w.surface.as_str()).collect(),
+        }
     }
 
     /// The word without its inflection, or None for one that carries no meaning of its own.
@@ -155,6 +227,13 @@ impl Converter {
             reading: reading[..reading.len() - inflection].iter().collect(),
             surface: surface[..surface.len() - inflection].iter().collect(),
         })
+    }
+}
+
+fn symbol_use(surface: &str) -> HistoryWord {
+    HistoryWord {
+        reading: SYMBOL_READING.to_owned(),
+        surface: surface.to_owned(),
     }
 }
 

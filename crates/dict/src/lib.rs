@@ -9,6 +9,7 @@ mod file;
 mod history;
 mod mozc;
 mod segmenter;
+mod symbols;
 mod user;
 
 use std::fmt;
@@ -16,6 +17,7 @@ use std::fmt;
 pub use conjugation::{UserWord, WordClass, infer_words};
 pub use history::{History, HistoryWord};
 pub use mozc::MozcSources;
+pub use symbols::Symbol;
 pub use user::{UserDictionary, UserEntry, UserIndex};
 
 #[derive(Debug)]
@@ -78,6 +80,8 @@ pub struct Dictionary {
     strings: String,
     readings: Vec<Reading>,
     entries: Vec<Entry>,
+    symbols: Vec<Symbol>,
+    symbol_index: symbols::SymbolIndex,
 }
 
 impl Dictionary {
@@ -136,6 +140,7 @@ mod tests {
                 "かき\t1\t1\t500\t柿\nに\t2\t2\t100\tに\nかき\t1\t1\t300\t牡蠣\n".into(),
                 "あ\t1\t1\t1\t亜\tSPELLING_CORRECTION\n".into(),
             ],
+            ..Default::default()
         }
     }
 

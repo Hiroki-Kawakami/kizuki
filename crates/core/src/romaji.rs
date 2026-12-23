@@ -50,7 +50,9 @@ const TABLE: &[(&str, &str)] = &[
     ("xya", "ゃ"), ("xyu", "ゅ"), ("xyo", "ょ"), ("lya", "ゃ"), ("lyu", "ゅ"), ("lyo", "ょ"),
     ("xtu", "っ"), ("xtsu", "っ"), ("ltu", "っ"), ("ltsu", "っ"),
     ("xwa", "ゎ"), ("lwa", "ゎ"), ("xka", "ゕ"), ("xke", "ゖ"),
-    (",", "、"), (".", "。"), ("-", "ー"), ("[", "「"), ("]", "」"),
+    (",", "、"), (".", "。"), ("-", "ー"), ("[", "「"), ("]", "」"), ("!", "！"), ("?", "？"),
+    ("zh", "←"), ("zj", "↓"), ("zk", "↑"), ("zl", "→"),
+    ("z.", "…"), ("z,", "‥"), ("z/", "・"), ("z-", "〜"), ("z[", "『"), ("z]", "』"),
 ];
 
 const VOWELS: &str = "aiueo";
@@ -65,6 +67,15 @@ impl Romaji {
         c.is_ascii_lowercase()
             || c == '\''
             || TABLE.iter().any(|(k, _)| k.len() == 1 && k.starts_with(c))
+    }
+
+    /// Whether `c` belongs to a sequence that has already begun.
+    pub fn continues(&self, c: char) -> bool {
+        !self.pending.is_empty()
+            && TABLE.iter().any(|(k, _)| {
+                k.strip_prefix(self.pending.as_str())
+                    .is_some_and(|rest| rest.starts_with(c))
+            })
     }
 
     pub fn pending(&self) -> &str {
@@ -147,6 +158,10 @@ mod tests {
         assert_eq!(convert("kon"), ("こ".into(), "n".into()));
         assert_eq!(convert("tsu"), ("つ".into(), "".into()));
         assert_eq!(convert("koohii-"), ("こおひいー".into(), "".into()));
+        assert_eq!(
+            convert("zhzjzkzlz.z,z/z-z[z]za"),
+            ("←↓↑→…‥・〜『』ざ".into(), "".into())
+        );
     }
 
     #[test]

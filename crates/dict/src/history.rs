@@ -103,6 +103,20 @@ impl History {
         self.usage(word, previous).map_or(0, |u| u.boost)
     }
 
+    /// Words used with `reading`, last used first by day and then most used first.
+    pub fn recent(&self, reading: &str) -> Vec<String> {
+        let today = (self.today)();
+        let state = self.lock();
+        let mut words: Vec<(u32, f64, &str)> = state
+            .entries
+            .iter()
+            .filter(|(k, _)| k.word.reading == reading && k.previous.is_none())
+            .map(|(k, u)| (u.day, u.weight(today), k.word.surface.as_str()))
+            .collect();
+        words.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+        words.into_iter().map(|(_, _, s)| s.to_owned()).collect()
+    }
+
     /// Has no effect on a word that has not been used.
     pub fn set_boost(&self, word: &HistoryWord, previous: Option<&HistoryWord>, boost: i32) {
         if let Some(usage) = self.lock().entries.get_mut(&key(word, previous)) {

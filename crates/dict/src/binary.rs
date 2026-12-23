@@ -6,10 +6,10 @@
 use std::fs;
 use std::path::Path;
 
-use crate::{Dictionary, Entry, Error, Reading, StrRef};
+use crate::{Dictionary, Entry, Error, Reading, StrRef, Symbol, symbols};
 
 const MAGIC: &[u8; 4] = b"KZKD";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 impl Dictionary {
     pub fn load(path: &Path) -> Result<Dictionary, Error> {
@@ -28,8 +28,7 @@ impl Dictionary {
 
         put_u32(&mut w, self.pos.len() as u32);
         for p in &self.pos {
-            put_u32(&mut w, p.len() as u32);
-            w.extend_from_slice(p.as_bytes());
+            put_str(&mut w, p);
         }
         for &c in &self.connection {
             w.extend_from_slice(&c.to_le_bytes());
@@ -57,6 +56,16 @@ impl Dictionary {
             put_u32(&mut w, e.surface.offset);
             put_u32(&mut w, e.surface.len);
         }
+
+        put_u32(&mut w, self.symbols.len() as u32);
+        for s in &self.symbols {
+            put_str(&mut w, &s.surface);
+            put_str(&mut w, &s.name);
+            put_u32(&mut w, s.keys.len() as u32);
+            for key in &s.keys {
+                put_str(&mut w, key);
+            }
+        }
         w
     }
 
@@ -73,8 +82,7 @@ impl Dictionary {
         let pos_count = r.u32()? as usize;
         let mut pos = Vec::with_capacity(pos_count);
         for _ in 0..pos_count {
-            let len = r.u32()? as usize;
-            pos.push(r.string(len)?);
+            pos.push(r.prefixed_string()?);
         }
         let connection = (0..pos_count * pos_count)
             .map(|_| r.i16())
@@ -83,8 +91,7 @@ impl Dictionary {
             .map(|_| r.u64())
             .collect::<Result<_, _>>()?;
 
-        let strings_len = r.u32()? as usize;
-        let strings = r.string(strings_len)?;
+        let strings = r.prefixed_string()?;
 
         let reading_count = r.u32()? as usize;
         let mut readings = Vec::with_capacity(reading_count);
@@ -112,6 +119,19 @@ impl Dictionary {
                 },
             });
         }
+
+        let symbol_count = r.u32()?;
+        let symbols = (0..symbol_count)
+            .map(|_| {
+                Ok(Symbol {
+                    surface: r.prefixed_string()?,
+                    name: r.prefixed_string()?,
+                    keys: (0..r.u32()?)
+                        .map(|_| r.prefixed_string())
+                        .collect::<Result<_, _>>()?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         if r.pos != bytes.len() {
             return Err(Error::Format("trailing data".into()));
         }
@@ -123,6 +143,8 @@ impl Dictionary {
             strings,
             readings,
             entries,
+            symbol_index: symbols::index(&symbols),
+            symbols,
         };
         dict.validate()?;
         Ok(dict)
@@ -157,6 +179,11 @@ fn put_u32(w: &mut Vec<u8>, v: u32) {
     w.extend_from_slice(&v.to_le_bytes());
 }
 
+fn put_str(w: &mut Vec<u8>, s: &str) {
+    put_u32(w, s.len() as u32);
+    w.extend_from_slice(s.as_bytes());
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -187,7 +214,8 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
-    fn string(&mut self, len: usize) -> Result<String, Error> {
+    fn prefixed_string(&mut self) -> Result<String, Error> {
+        let len = self.u32()? as usize;
         String::from_utf8(self.take(len)?.to_vec())
             .map_err(|_| Error::Format("invalid utf-8".into()))
     }

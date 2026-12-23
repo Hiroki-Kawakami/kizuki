@@ -6,6 +6,7 @@
 mod convert;
 mod engine;
 mod kana;
+mod palette;
 mod ranking;
 mod romaji;
 

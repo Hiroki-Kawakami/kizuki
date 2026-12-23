@@ -43,6 +43,60 @@ fn mozc_dictionary() {
     okurigana_hints(&conv);
     user_words(&conv);
     history(&conv);
+    symbols(&conv);
+    single_words_come_before_compounds(&conv);
+}
+
+fn single_words_come_before_compounds(conv: &Converter) {
+    for (reading, word, compound) in [
+        ("にじ", "虹", "2時"),
+        ("ごじ", "誤字", "5時"),
+        ("さんじ", "惨事", "3時"),
+        ("さんかいは", "山塊は", "3回は"),
+    ] {
+        let c = convert(conv, reading);
+        let position = |s: &str| c.iter().position(|(c, _)| c == s);
+        assert!(
+            position(word).is_some() && position(word) < position(compound),
+            "{reading}: {c:?}"
+        );
+    }
+
+    let dict = conv.user_dictionary().dictionary().clone();
+    let conv = Converter::new(dict);
+    let reading: Vec<char> = "にじ".chars().collect();
+    let context = Context::default();
+    let mut uses = 0;
+    loop {
+        let c = conv.convert(&reading, &[], &context);
+        if c[0].surface == "2時" {
+            break;
+        }
+        let compound = c.iter().position(|c| c.surface == "2時").unwrap();
+        conv.learn(&c, compound, &context);
+        uses += 1;
+        assert!(uses < 10);
+    }
+    assert_eq!(convert(&conv, "にほん")[0].0, "日本");
+    assert_eq!(convert(&conv, "に")[0].0, "に");
+}
+
+fn symbols(conv: &Converter) {
+    for (reading, first, symbol) in [
+        ("ほし", "星", "☆"),
+        ("ほし", "星", "⭐️"),
+        ("やじるし", "矢印", "→"),
+        ("かっこ", "カッコ", "「」"),
+        ("はーと", "ハート", "❤️"),
+    ] {
+        let c = convert(conv, reading);
+        assert_eq!(c[0].0, first);
+        assert!(c.iter().any(|(s, _)| s == symbol), "{reading}: {c:?}");
+    }
+    let c = conv.convert_ascii("heart", &Context::default());
+    assert!(c.iter().any(|c| c.surface == "❤️"), "{c:?}");
+    let found = conv.dictionary().search_symbols(&["hart"]);
+    assert!(found.iter().any(|s| s.surface == "📊"), "{found:?}");
 }
 
 fn history(conv: &Converter) {

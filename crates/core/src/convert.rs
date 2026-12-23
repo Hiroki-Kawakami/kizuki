@@ -25,6 +25,13 @@ const HINT_KANJI_AFTER_COST: i32 = 10000;
 const HINT_EARLY_KANJI_COST: i32 = 3000;
 /// Keeps candidates with kanji after a hint below the others unless the user chose otherwise.
 const KANJI_AFTER_HINT_SCORE: i32 = 30000;
+/// Costs of nouns tell nothing about how common they are together, so a single word of the same reading
+/// is preferred unless it is worse by this much.
+const COMPOUND_SCORE: i32 = 1000;
+/// The same for compounds with a number, which are usually typed with digits instead.
+const NUMBER_COMPOUND_SCORE: i32 = 10000;
+/// Words worse than a compound by more than this are not listed next to it.
+const MAX_WORD_BEHIND_COMPOUND: i32 = 6000;
 const MAX_CANDIDATES: usize = 64;
 const MAX_POPS: usize = 20000;
 pub(crate) const BOS_EOS: u16 = 0;
@@ -40,6 +47,10 @@ pub struct Candidate {
     pub(crate) score: i32,
     /// Always listed first, as the user registered it for this very reading.
     pub(crate) registered: bool,
+    /// Symbols of one reading share a score.
+    pub(crate) symbol: bool,
+    /// Consists of several nouns in a row.
+    pub(crate) compound: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +67,9 @@ pub struct Converter {
     user: Arc<UserDictionary>,
     history: Arc<History>,
     noun: Vec<bool>,
+    number: Vec<bool>,
     unknown_pos: u16,
+    symbol_pos: u16,
 }
 
 struct Node {
@@ -114,15 +127,23 @@ impl Converter {
 
     pub fn with_user_data(user: Arc<UserDictionary>, history: Arc<History>) -> Converter {
         let dict = user.dictionary().clone();
-        let noun = (0..dict.pos_count())
-            .map(|i| dict.pos_feature(i as u16).starts_with("名詞"))
-            .collect();
+        let pos_starting_with = |prefixes: &[&str]| -> Vec<bool> {
+            (0..dict.pos_count())
+                .map(|i| dict.pos_feature(i as u16))
+                .map(|feature| prefixes.iter().any(|p| feature.starts_with(p)))
+                .collect()
+        };
+        let noun = pos_starting_with(&["名詞"]);
+        let number = pos_starting_with(&["名詞,数"]);
         let unknown_pos = dict.pos_id("名詞,一般,*,*,*,*,*").unwrap_or(BOS_EOS);
+        let symbol_pos = dict.pos_id("記号,一般,*,*,*,*,*").unwrap_or(BOS_EOS);
         Converter {
+            symbol_pos,
             dict,
             user,
             history,
             noun,
+            number,
             unknown_pos,
         }
     }
@@ -139,8 +160,9 @@ impl Converter {
         &self.history
     }
 
-    /// Candidates for the first phrase of `reading`, best first. When the phrase is a run of nouns, only
-    /// the first candidate covers the whole run and the rest cover its leading noun.
+    /// Candidates for the first phrase of `reading`, best first. When the phrase is a run of nouns, the
+    /// first candidates convert the whole run, together or as a single word, and the rest cover its
+    /// leading noun.
     /// User words read exactly as `reading` in their dictionary form come before everything else.
     /// Each position in `hints` is where okurigana begins, less than the length of `reading`. Candidates
     /// with only kana after it come first, and among them kanji ending right there is preferred.
@@ -167,6 +189,8 @@ impl Converter {
                     words: Vec::new(),
                     score: 0,
                     registered: false,
+                    symbol: false,
+                    compound: false,
                 });
             }
             return candidates;
@@ -186,9 +210,35 @@ impl Converter {
                     .get(phrase_last + 1)
                     .map_or(BOS_EOS, |&b| lat.nodes[b].lid);
                 let cost = self.path_cost(&lat, compound, left_rid, right_lid);
-                let c = self.candidate(&lat, reading, compound, cost);
+                let mut c = self.candidate(&lat, reading, compound, cost);
+                c.compound = true;
+                c.score += if compound
+                    .iter()
+                    .any(|&id| self.number[lat.nodes[id].lid as usize])
+                {
+                    NUMBER_COMPOUND_SCORE
+                } else {
+                    COMPOUND_SCORE
+                };
                 if seen.insert((c.surface.clone(), c.len)) {
                     candidates.push(c);
+                }
+                let end = node(phrase_last).end;
+                let nodes = compound.iter().map(|&id| &lat.nodes[id]);
+                let nouns_end = nodes
+                    .rev()
+                    .find(|node| self.noun[node.lid as usize])
+                    .map(|node| node.end);
+                let strict = |a: &Node, b: &Node| !self.dict.is_boundary(a.rid, b.lid);
+                let words = self
+                    .paths(&lat, left_rid, end, right_lid, strict)
+                    .take_while(|(_, c)| *c <= cost + MAX_WORD_BEHIND_COMPOUND)
+                    .filter(|(path, _)| Some(lat.nodes[path[0]].end) == nouns_end);
+                for (path, cost) in words {
+                    let c = self.candidate(&lat, reading, &path, cost);
+                    if seen.insert((c.surface.clone(), c.len)) {
+                        candidates.push(c);
+                    }
                 }
                 self.collect(
                     &lat,
@@ -215,17 +265,97 @@ impl Converter {
                 );
             }
         }
-        let others = &mut candidates[registered..];
+        let mut others = candidates.split_off(registered);
         for c in others.iter_mut() {
             if has_kanji_after_hint(c, hints) {
                 c.score += KANJI_AFTER_HINT_SCORE;
             }
         }
         others.sort_by_key(|c| has_kanji_after_hint(c, hints));
-        // A run of nouns keeps its place: it is listed once, not ranked against its leading noun.
-        let run = matches!(others, [a, b, ..] if a.len > b.len) as usize;
-        self.rank(&mut others[run..], context);
+        // Conversions of a whole run of nouns are not ranked against its leading noun.
+        let len = others.first().map_or(n, |c| c.len);
+        let mut shorter = others.split_off(others.iter().take_while(|c| c.len == len).count());
+        if hints.is_empty() && len == n {
+            let key: String = reading.iter().collect();
+            let words = others.iter().filter(|c| c.words.len() == 1);
+            let after_words = words.map(|c| c.score).max();
+            let score = after_words.unwrap_or(others.first().map_or(0, |c| c.score));
+            for symbol in self.symbol_candidates(&key) {
+                if seen.insert((symbol.surface.clone(), n)) {
+                    others.push(Candidate { score, ..symbol });
+                }
+            }
+        }
+        self.rank(&mut others, context);
+        self.rank(&mut shorter, context);
+        candidates.append(&mut others);
+        candidates.append(&mut shorter);
         candidates
+    }
+
+    /// Candidates for `reading` typed in ASCII, best first. There is always one.
+    pub fn convert_ascii(&self, reading: &str, context: &Context) -> Vec<Candidate> {
+        let word = |surface: &str, lid: u16, rid: u16| Candidate {
+            surface: surface.to_owned(),
+            len: reading.chars().count(),
+            cost: 0,
+            words: vec![Word {
+                reading: reading.to_owned(),
+                surface: surface.to_owned(),
+                lid,
+                rid,
+                cost: 0,
+            }],
+            score: 0,
+            registered: false,
+            symbol: false,
+            compound: false,
+        };
+        let user = self.user.index();
+        let mut candidates: Vec<Candidate> = user
+            .get(reading)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.is_dictionary_form)
+            .map(|e| Candidate {
+                registered: true,
+                ..word(&e.surface, e.pos, e.pos)
+            })
+            .collect();
+        let dict_words = self.dict.lookup(reading);
+        candidates.extend(dict_words.map(|w| word(w.surface, w.lid, w.rid)));
+        candidates.extend(self.symbol_candidates(reading));
+        for text in [kana::to_fullwidth(reading), reading.to_owned()] {
+            candidates.push(word(&text, self.unknown_pos, self.unknown_pos));
+        }
+        let mut seen = HashSet::new();
+        candidates.retain(|c| seen.insert(c.surface.clone()));
+        let registered = candidates.iter().filter(|c| c.registered).count();
+        let first_symbol = candidates.iter().position(|c| c.symbol);
+        for (i, c) in candidates.iter_mut().enumerate() {
+            c.score = first_symbol.filter(|_| c.symbol).unwrap_or(i) as i32;
+        }
+        self.rank(&mut candidates[registered..], context);
+        candidates
+    }
+
+    fn symbol_candidates(&self, reading: &str) -> impl Iterator<Item = Candidate> {
+        self.dict.symbols_for(reading).map(move |s| Candidate {
+            surface: s.surface.clone(),
+            len: reading.chars().count(),
+            cost: 0,
+            words: vec![Word {
+                reading: reading.to_owned(),
+                surface: s.surface.clone(),
+                lid: self.symbol_pos,
+                rid: self.symbol_pos,
+                cost: 0,
+            }],
+            score: 0,
+            registered: false,
+            symbol: true,
+            compound: false,
+        })
     }
 
     fn exact_user_words(
@@ -473,6 +603,8 @@ impl Converter {
             words,
             score: cost,
             registered: false,
+            symbol: false,
+            compound: false,
         }
     }
 }

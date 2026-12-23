@@ -17,12 +17,23 @@ let
     "id.def" = { path = "dictionary_oss/id.def"; hash = "sha256-B6BaJow3g7fgKzbkqlkVVaLdGaHzyTiRV2dAdhwVTy0="; };
     "README.txt" = { path = "dictionary_oss/README.txt"; hash = "sha256-ax3ma8b6MOC0XcRbjI9sV714r/kjwmGj7/+sjrhve6w="; };
     "segmenter.def" = { path = "rules/segmenter.def"; hash = "sha256-+vFOyYehLjbHlrNbT4TiEMangPWuUr3cf4CszFiGGyE="; };
+    "symbol.tsv" = { path = "symbol/symbol.tsv"; hash = "sha256-vGiwMqGV8gPcy6b5VmdCQZm6mxhf7ivmTuqpWSU8CXo="; };
+    "emoji_data.tsv" = { path = "emoji/emoji_data.tsv"; hash = "sha256-zUaVZOHMTl7E3EA1zeOFaOhtpFKIScpzdMlr9igWBXI="; };
   };
+  cldrTag = "release-48";
+  cldrFiles = {
+    "annotations-en.xml" = { path = "annotations/en.xml"; hash = "sha256-hRGq3QRv26Lw/+WQJmzti79IF1rRObJnXYXXFBBXsjU="; };
+    "annotations-en-derived.xml" = { path = "annotationsDerived/en.xml"; hash = "sha256-12vQQcjJ57ALcWr/i32dv1CYdwEOGR1e/QaL4lU+Bm4="; };
+  };
+  fetch = base: pkgs.lib.mapAttrsToList (name: f: {
+    inherit name;
+    path = pkgs.fetchurl {
+      url = "${base}/${f.path}";
+      inherit (f) hash;
+    };
+  });
 in
-pkgs.linkFarm "mozc-data-${builtins.substring 0 7 rev}" (pkgs.lib.mapAttrsToList (name: f: {
-  inherit name;
-  path = pkgs.fetchurl {
-    url = "https://raw.githubusercontent.com/google/mozc/${rev}/src/data/${f.path}";
-    inherit (f) hash;
-  };
-}) files)
+pkgs.linkFarm "mozc-data-${builtins.substring 0 7 rev}" (
+  fetch "https://raw.githubusercontent.com/google/mozc/${rev}/src/data" files
+  ++ fetch "https://raw.githubusercontent.com/unicode-org/cldr/${cldrTag}/common" cldrFiles
+)

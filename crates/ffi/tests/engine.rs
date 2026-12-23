@@ -22,6 +22,7 @@ fn write_dictionary() -> CString {
         connection: "2\n0\n0\n0\n0\n".into(),
         segmenter: "* * true\n".into(),
         dictionaries: vec!["かき\t1\t1\t300\t牡蠣\nかき\t1\t1\t500\t柿\n".into()],
+        ..Default::default()
     };
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine.dict");
     Dictionary::from_mozc(&src).unwrap().save(&path).unwrap();

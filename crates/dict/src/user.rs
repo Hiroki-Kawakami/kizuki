@@ -219,6 +219,7 @@ mod tests {
             connection: format!("4\n{}", "0\n".repeat(16)),
             segmenter: "* * true\n".into(),
             dictionaries: vec!["か\t1\t1\t1\t蚊\n".into()],
+            ..Default::default()
         };
         Arc::new(Dictionary::from_mozc(&src).unwrap())
     }

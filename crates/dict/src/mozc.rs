@@ -6,38 +6,48 @@
 use std::fs;
 use std::path::Path;
 
-use crate::{Dictionary, Entry, Error, Reading, StrRef, segmenter};
+use crate::{Dictionary, Entry, Error, Reading, StrRef, segmenter, symbols};
 
+#[derive(Default)]
 pub struct MozcSources {
     pub id_def: String,
     pub connection: String,
     pub segmenter: String,
     pub dictionaries: Vec<String>,
+    pub symbols: String,
+    pub emoji: String,
+    /// CLDR annotations, which give the English names of symbols and emoji.
+    pub annotations: Vec<String>,
 }
 
 impl MozcSources {
-    /// Reads `id.def`, `connection_single_column.txt`, `segmenter.def` and `dictionary*.txt` from `dir`.
+    /// Reads `id.def`, `connection_single_column.txt`, `segmenter.def`, `dictionary*.txt`, `symbol.tsv`,
+    /// `emoji_data.tsv` and `annotations*.xml` from `dir`.
     pub fn read_dir(dir: &Path) -> Result<MozcSources, Error> {
-        let mut names: Vec<String> = fs::read_dir(dir)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("dictionary") && n.ends_with(".txt"))
-            .collect();
-        names.sort();
-        if names.is_empty() {
-            return Err(Error::Format(format!(
-                "no dictionary*.txt in {}",
-                dir.display()
-            )));
-        }
+        let read_all = |prefix: &str, suffix: &str| -> Result<Vec<String>, Error> {
+            let mut names: Vec<String> = fs::read_dir(dir)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(prefix) && n.ends_with(suffix))
+                .collect();
+            names.sort();
+            if names.is_empty() {
+                return Err(Error::Format(format!(
+                    "no {prefix}*{suffix} in {}",
+                    dir.display()
+                )));
+            }
+            let texts = names.iter().map(|n| fs::read_to_string(dir.join(n)));
+            Ok(texts.collect::<Result<_, _>>()?)
+        };
         Ok(MozcSources {
             id_def: fs::read_to_string(dir.join("id.def"))?,
             connection: fs::read_to_string(dir.join("connection_single_column.txt"))?,
             segmenter: fs::read_to_string(dir.join("segmenter.def"))?,
-            dictionaries: names
-                .iter()
-                .map(|n| fs::read_to_string(dir.join(n)))
-                .collect::<Result<_, _>>()?,
+            dictionaries: read_all("dictionary", ".txt")?,
+            symbols: fs::read_to_string(dir.join("symbol.tsv"))?,
+            emoji: fs::read_to_string(dir.join("emoji_data.tsv"))?,
+            annotations: read_all("annotations", ".xml")?,
         })
     }
 }
@@ -105,6 +115,7 @@ impl Dictionary {
             readings.last_mut().unwrap().entries_end = entries.len() as u32;
         }
 
+        let symbols = symbols::parse(src);
         Ok(Dictionary {
             pos,
             connection,
@@ -112,6 +123,8 @@ impl Dictionary {
             strings,
             readings,
             entries,
+            symbol_index: symbols::index(&symbols),
+            symbols,
         })
     }
 }

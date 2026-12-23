@@ -67,6 +67,18 @@ const WORDS: &str = "\
 おくる\t12\t12\t3000\t贈る
 ";
 
+const SYMBOLS: &str = "\
+POS\tCHAR\tReading\tdescription\tadditional
+記号\t☀\tてんき はれ\t太陽
+記号\t☂\tてんき かさ\t傘
+記号\t♨\tおんせん\t温泉
+";
+
+const ANNOTATIONS: &str = "\
+<annotation cp=\"☀\">sun | weather</annotation>
+<annotation cp=\"☂\">umbrella | weather</annotation>
+";
+
 fn dict() -> Arc<Dictionary> {
     let id_def: String = POS
         .iter()
@@ -80,6 +92,9 @@ fn dict() -> Arc<Dictionary> {
         connection,
         segmenter: SEGMENTER.into(),
         dictionaries: vec![WORDS.into()],
+        symbols: SYMBOLS.into(),
+        annotations: vec![ANNOTATIONS.into()],
+        ..Default::default()
     };
     Arc::new(Dictionary::from_mozc(&src).unwrap())
 }
@@ -812,6 +827,156 @@ fn input_of_a_registration_is_not_learned() {
     }
     s.typ("AtTe");
     assert_eq!(s.preedit(), "▼合って");
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent {
+        key: Key::Char(c),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn symbols_are_typed_with_z() {
+    let mut s = Session::new();
+    s.typ("zhz/z.");
+    assert_eq!(s.take(), "←・…");
+    s.typ("Kyouz/");
+    assert_eq!(s.preedit(), "▽きょう・");
+    s.key(Key::Escape).typ("AtTez.");
+    assert_eq!(s.take(), "");
+    assert!(s.preedit().ends_with('…'), "{}", s.preedit());
+}
+
+#[test]
+fn exclamation_and_question_marks_are_wide_in_kana_mode() {
+    let mut s = Session::new();
+    s.typ("a!?1(");
+    assert_eq!(s.take(), "あ！？1(");
+    s.typ("AtTe?");
+    s.typ("Kyou!\n");
+    assert_eq!(s.take(), "合って？きょう！");
+    s.key(Key::Eisu).key(Key::Char('!'));
+    assert!(!s.last.as_ref().unwrap().consumed);
+}
+
+#[test]
+fn slash_starts_ascii_input() {
+    let mut s = Session::new();
+    s.typ("/README.md");
+    assert_eq!(s.preedit(), "▽README.md");
+    s.typ("\n");
+    assert_eq!(s.take(), "README.md");
+    s.typ("/File").key(ctrl('e'));
+    assert_eq!(s.take(), "Ｆｉｌｅ");
+    s.typ("//");
+    assert_eq!((s.take(), s.preedit()), ("/".into(), "".into()));
+    s.typ("/q ");
+    assert_eq!(s.preedit(), "▼ｑ");
+    s.typ(" \na");
+    assert_eq!(s.take(), "qあ");
+    s.typ("/a").key(Key::Backspace);
+    assert_eq!(s.preedit(), "▽");
+    s.key(Key::Backspace);
+    assert_eq!((s.take(), s.preedit()), ("".into(), "".into()));
+}
+
+#[test]
+fn ascii_input_converts_to_symbols_and_registered_words() {
+    let mut s = Session::new();
+    s.typ("/weather  ");
+    assert_eq!(s.list().unwrap().0, ["☀", "☂", "ｗｅａｔｈｅｒ", "weather"]);
+    s.key(Key::Escape).key(Key::Escape);
+    assert_eq!(s.preedit(), "▽weather");
+    s.typ(" ").start_registration();
+    s.typ("Tenki \n\n");
+    assert_eq!(s.take(), "天気");
+    s.typ("/weather ");
+    assert_eq!(s.preedit(), "▼天気");
+}
+
+#[test]
+fn half_width_katakana_is_committed_with_ctrl() {
+    let mut s = Session::new();
+    s.typ("Gakkou").key(ctrl('q'));
+    assert_eq!(s.take(), "ｶﾞｯｺｳ");
+    s.typ("AtTe").key(ctrl('q'));
+    assert_eq!((s.take(), s.preedit()), ("ｱｯﾃ".into(), "".into()));
+    assert!(!s.key(ctrl('q')).last.as_ref().unwrap().consumed);
+}
+
+#[test]
+fn symbols_follow_the_words_of_the_same_reading() {
+    let c = convert("てんき", &[]);
+    assert_eq!(surfaces(&c)[..3], ["天気", "☀", "☂"]);
+    assert_eq!(surfaces(&convert("おんせん", &[]))[1], "♨");
+}
+
+#[test]
+fn a_symbol_moves_up_among_symbols_first() {
+    let mut s = Session::new();
+    for _ in 0..2 {
+        s.typ("Tenki   \n");
+        assert_eq!(s.take(), "☂");
+    }
+    s.typ("Tenki  ");
+    assert_eq!(s.list().unwrap().0[..3], ["天気", "☂", "☀"]);
+    s.typ("\n");
+    for _ in 0..2 {
+        s.typ("Tenki  \n");
+    }
+    s.typ("Tenki ");
+    assert_eq!(s.preedit(), "▼☂");
+}
+
+#[test]
+fn palette_finds_symbols_by_part_of_a_name() {
+    let mut s = Session::new();
+    s.typ("n;");
+    assert_eq!((s.take(), s.preedit()), ("ん".into(), "[記号]".into()));
+    assert_eq!(s.list(), None);
+    s.typ("brel");
+    assert_eq!(s.preedit(), "[記号]brel");
+    assert_eq!(s.list().unwrap().0, ["☂  傘"]);
+    s.typ("\n");
+    assert_eq!((s.take(), s.preedit()), ("☂".into(), "".into()));
+    s.typ(";");
+    assert_eq!(s.list().unwrap().0, ["☂  傘"]);
+    s.typ("tenk");
+    assert_eq!(s.list().unwrap().0, ["☂  傘", "☀  太陽"]);
+    s.typ("2");
+    assert_eq!(s.take(), "☀");
+    s.typ(";;");
+    assert_eq!((s.take(), s.preedit()), (";".into(), "".into()));
+}
+
+#[test]
+fn palette_closes_without_committing() {
+    let mut s = Session::new();
+    s.typ(";zzz\n");
+    assert_eq!(s.preedit(), "[記号]zzz");
+    s.key(Key::Escape);
+    assert_eq!(s.preedit(), "");
+    s.typ(";").key(Key::Backspace);
+    assert_eq!(s.preedit(), "");
+    s.typ(";sun").key(Key::Eisu);
+    assert_eq!((s.take(), s.preedit()), ("".into(), "".into()));
+    s.key(Key::Kana).typ(";sun");
+    let out = s.engine.commit();
+    assert_eq!((out.commit.as_str(), out.preedit.len()), ("", 0));
+}
+
+#[test]
+fn palette_can_be_used_while_registering() {
+    let mut s = Session::new();
+    s.typ("Nu").start_registration();
+    s.typ(";sun\n");
+    assert_eq!(s.preedit(), "[登録:ぬ]☀");
+    s.typ("\n");
+    assert_eq!(s.take(), "☀");
 }
 
 #[test]

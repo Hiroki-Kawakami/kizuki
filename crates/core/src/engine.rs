@@ -5,10 +5,11 @@
 
 use std::sync::Arc;
 
-use kizuki_dict::{Dictionary, History, UserDictionary, UserWord, WordClass, infer_words};
+use kizuki_dict::{Dictionary, History, Symbol, UserDictionary, UserWord, WordClass, infer_words};
 
 use crate::convert::{Candidate, Converter};
 use crate::kana;
+use crate::palette::Palette;
 use crate::ranking::Context;
 use crate::romaji::Romaji;
 
@@ -157,10 +158,13 @@ struct Composing {
     hints: Vec<usize>,
     /// The first kana after the last hint has not been typed yet; it will start conversion.
     awaits_okurigana: bool,
+    /// The reading is ASCII, taken as typed.
+    ascii: bool,
 }
 
 struct Converting {
     reading: Vec<char>,
+    ascii: bool,
     hints: Vec<usize>,
     candidates: Vec<Candidate>,
     selected: usize,
@@ -176,6 +180,7 @@ enum State {
     Idle,
     Composing(Composing),
     Converting(Converting),
+    Searching(Palette),
 }
 
 impl Converting {
@@ -198,7 +203,7 @@ impl Converting {
 }
 
 fn is_punctuation(c: char) -> bool {
-    "、。,.!?".contains(c)
+    "、。,.!?！？".contains(c)
 }
 
 /// Input of a word to register. While it is open, `Engine::state` belongs to that input and what it
@@ -413,6 +418,13 @@ impl Engine {
             return false;
         }
         let m = event.modifiers;
+        if let Key::Char(ch) = event.key
+            && m.ctrl
+            && !(m.alt || m.meta)
+            && self.commit_other_width(ch, commit)
+        {
+            return true;
+        }
         if m.ctrl || m.alt || m.meta {
             commit.push_str(&self.take_visible());
             return false;
@@ -426,7 +438,65 @@ impl Engine {
             }
             State::Composing(c) => self.composing(c, event.key, commit),
             State::Converting(c) => self.converting(c, event.key, commit),
+            State::Searching(p) => self.searching(p, event.key, commit),
         }
+    }
+
+    /// Commits the reading in the width that Ctrl and `ch` stand for. Returns false if they stand for none.
+    fn commit_other_width(&mut self, ch: char, commit: &mut String) -> bool {
+        let (reading, ascii) = match &self.state {
+            State::Composing(c) => (&c.reading, c.ascii),
+            State::Converting(c) => (&c.reading, c.ascii),
+            _ => return false,
+        };
+        let mut text: String = reading.iter().collect();
+        let to_other_width = match (ch, ascii) {
+            ('q', false) => kana::to_halfwidth_katakana,
+            ('e', true) => kana::to_fullwidth,
+            _ => return false,
+        };
+        text.push_str(&self.romaji.flush());
+        commit.push_str(&to_other_width(&text));
+        self.state = State::Idle;
+        if self.registration.is_none() {
+            self.forget_context();
+        }
+        true
+    }
+
+    fn searching(&mut self, mut p: Palette, key: Key, commit: &mut String) -> bool {
+        let last = p.found.len().saturating_sub(1);
+        let mut picked = None;
+        match key {
+            Key::Char(';') if p.query.is_empty() => {
+                commit.push(';');
+                return true;
+            }
+            Key::Space | Key::Down => p.selected = (p.selected + 1).min(last),
+            Key::Up => p.selected = p.selected.saturating_sub(1),
+            Key::Left | Key::Right => {
+                let forward = key == Key::Right;
+                p.selected = self.config.turn_page(p.selected, p.found.len(), forward);
+            }
+            Key::Enter => picked = Some(p.selected),
+            Key::Char(ch) if self.config.select_keys.contains(&ch) => {
+                picked = self.config.index_for(ch, p.selected, p.found.len());
+            }
+            Key::Char(ch) => p.push(ch, &self.converter),
+            Key::Backspace if p.pop(&self.converter) => {}
+            Key::Backspace | Key::Escape => return true,
+            _ => {}
+        }
+        if let Some(symbol) = picked.and_then(|i| p.found.get(i)) {
+            commit.push_str(&symbol.surface);
+            if self.registration.is_none() {
+                self.converter.learn_symbol(&symbol.surface);
+                self.forget_context();
+            }
+            return true;
+        }
+        self.state = State::Searching(p);
+        true
     }
 
     fn follow_with_kana(&mut self, text: &str) {
@@ -467,8 +537,22 @@ impl Engine {
                 self.state = State::Composing(comp);
                 true
             }
-            Key::Char(c) if Romaji::accepts(c) => {
+            Key::Char(c) if Romaji::accepts(c) || self.romaji.continues(c) => {
                 commit.push_str(&self.romaji.push(c));
+                true
+            }
+            Key::Char('/') => {
+                commit.push_str(&self.romaji.flush());
+                self.state = State::Composing(Composing {
+                    ascii: true,
+                    ..Default::default()
+                });
+                true
+            }
+            Key::Char(';') => {
+                commit.push_str(&self.romaji.flush());
+                self.refresh_user_data();
+                self.state = State::Searching(Palette::new(&self.converter));
                 true
             }
             Key::Char(c) => {
@@ -491,7 +575,39 @@ impl Engine {
         }
     }
 
+    fn composing_ascii(&mut self, mut c: Composing, key: Key, commit: &mut String) -> bool {
+        match key {
+            Key::Char('/') if c.reading.is_empty() => {
+                commit.push('/');
+                return true;
+            }
+            Key::Char(ch) => c.reading.push(ch),
+            Key::Space if !c.reading.is_empty() => {
+                self.refresh_user_data();
+                let reading: String = c.reading.iter().collect();
+                let candidates = self.converter.convert_ascii(&reading, &self.context);
+                self.state = State::Converting(self.start_converting(c.reading, candidates, true));
+                return true;
+            }
+            Key::Enter => {
+                commit.extend(c.reading.iter());
+                if self.registration.is_none() {
+                    self.forget_context();
+                }
+                return true;
+            }
+            Key::Backspace if c.reading.pop().is_some() => {}
+            Key::Backspace | Key::Escape => return true,
+            _ => {}
+        }
+        self.state = State::Composing(c);
+        true
+    }
+
     fn composing(&mut self, mut c: Composing, key: Key, commit: &mut String) -> bool {
+        if c.ascii {
+            return self.composing_ascii(c, key, commit);
+        }
         match key {
             Key::Char('q' | 'Q') => {
                 c.reading.extend(self.romaji.flush().chars());
@@ -504,7 +620,7 @@ impl Engine {
                 c.awaits_okurigana = !c.hints.is_empty();
                 return self.composed(c);
             }
-            Key::Char(ch) if Romaji::accepts(ch) => {
+            Key::Char(ch) if Romaji::accepts(ch) || self.romaji.continues(ch) => {
                 c.reading.extend(self.romaji.push(ch).chars());
                 return self.composed(c);
             }
@@ -589,7 +705,12 @@ impl Engine {
                     c = self.convert_growing(c.reading, c.hints);
                 }
             }
-            Key::Char(ch) if ch != 'q' && (ch.is_ascii_lowercase() || "'-".contains(ch)) => {
+            Key::Char(ch)
+                if ch != 'q'
+                    && (ch.is_ascii_lowercase()
+                        || "'-".contains(ch)
+                        || self.romaji.continues(ch)) =>
+            {
                 let kana = self.romaji.push(ch);
                 if !kana.is_empty() {
                     c.reading.extend(kana.chars());
@@ -608,6 +729,7 @@ impl Engine {
                     self.state = State::Composing(Composing {
                         reading: c.reading,
                         hints: c.hints,
+                        ascii: false,
                         awaits_okurigana: true,
                     });
                     return true;
@@ -669,7 +791,7 @@ impl Engine {
                     return true;
                 }
             }
-            Key::Char('q' | 'Q') => {
+            Key::Char('q' | 'Q') if !c.ascii => {
                 self.commit_katakana(&c.reading, commit);
                 return true;
             }
@@ -693,6 +815,7 @@ impl Engine {
                 self.state = State::Composing(Composing {
                     reading: c.reading,
                     hints: c.hints,
+                    ascii: c.ascii,
                     awaits_okurigana: false,
                 });
                 return true;
@@ -703,13 +826,17 @@ impl Engine {
         true
     }
 
-    fn convert(&mut self, reading: Vec<char>, hints: Vec<usize>) -> Converting {
+    fn refresh_user_data(&mut self) {
         if let Err(e) = self.converter.user_dictionary().refresh() {
             self.error = Some(e.to_string());
         }
         if let Err(e) = self.converter.history().refresh() {
             self.error = Some(e.to_string());
         }
+    }
+
+    fn convert(&mut self, reading: Vec<char>, hints: Vec<usize>) -> Converting {
+        self.refresh_user_data();
         let effective: Vec<usize> = hints
             .iter()
             .copied()
@@ -717,8 +844,21 @@ impl Engine {
             .collect();
         let candidates = self.converter.convert(&reading, &effective, &self.context);
         Converting {
-            reading,
             hints,
+            ..self.start_converting(reading, candidates, false)
+        }
+    }
+
+    fn start_converting(
+        &self,
+        reading: Vec<char>,
+        candidates: Vec<Candidate>,
+        ascii: bool,
+    ) -> Converting {
+        Converting {
+            reading,
+            ascii,
+            hints: Vec::new(),
             candidates,
             selected: 0,
             spaces: 1,
@@ -746,6 +886,7 @@ impl Engine {
                     .filter(|&&p| p > len)
                     .map(|&p| p - len)
                     .collect(),
+                ascii: false,
                 awaits_okurigana: false,
             });
         }
@@ -789,6 +930,7 @@ impl Engine {
                 text.extend(c.reading[cand.len..].iter());
                 text.push_str(&self.romaji.flush());
             }
+            State::Searching(_) => {}
         }
         text
     }
@@ -841,6 +983,22 @@ impl Engine {
                 if c.list_open {
                     let surface = |c: &Candidate| c.surface.clone();
                     candidates = Some(self.config.page(c.selected, &c.candidates, surface));
+                }
+            }
+            State::Searching(p) => {
+                preedit.push(PreeditSegment {
+                    text: "[記号]".to_owned(),
+                    kind: SegmentKind::Label,
+                });
+                if !p.query.is_empty() {
+                    preedit.push(PreeditSegment {
+                        text: p.query.clone(),
+                        kind: SegmentKind::Composing,
+                    });
+                }
+                if !p.found.is_empty() {
+                    let describe = |s: &Symbol| format!("{}  {}", s.surface, s.name);
+                    candidates = Some(self.config.page(p.selected, &p.found, describe));
                 }
             }
         }
